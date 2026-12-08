@@ -82,6 +82,9 @@ refresh.  When another process writes to the store, a timer
 the visible review buffers.  That only touches overlays, so Magit
 doesn't refresh.
 
+The price is that point can't enter a thread and its text can't be
+selected.  The thread buffer (`; v`) shows a thread as real text instead.
+
 ### Why the store lives in the worktree
 
 By default the store is a plain `.review/` directory at the top of the
@@ -181,6 +184,9 @@ line it is anchored to.
 | `; x` | `magit-review-toggle-resolved` | Resolve or reopen |
 | `; e` / `; k` | `magit-review-edit` / `magit-review-delete` | Edit or delete a comment or a whole thread |
 | `; TAB` | `magit-review-toggle-thread` | Expand or collapse a thread (resolved threads start collapsed) |
+| `; v` | `magit-review-view-thread` | Open the thread in a read-only buffer as real text (see below); clicking a thread's header does the same |
+| `; w` | `magit-review-copy-comment` | Copy a comment's body to the kill ring (asks which if there are several, defaulting to the latest) |
+| `; o` | `magit-review-open-link` | Open a URL or existing file path mentioned in the thread (asks which if there are several) |
 | `; t` | `magit-review-toggle-display` | Hide or show all threads (hidden threads show as `[N threads]`) |
 | `}` / `{` | `magit-review-next-thread` / `-previous-thread` | Next or previous thread in the current scope, continuing into adjacent reviewed commits (see below) |
 | `; s` | `magit-review-cycle-navigation-scope` | Cycle the navigation scope: `all` → `open` → `needs my reply` |
@@ -245,6 +251,45 @@ down to older commits and `{` up to newer ones.  Commits without
 threads in scope are skipped.  Range diff buffers (`A..B`) don't cross
 into other commits: `{` and `}` stop at the range's first and last
 thread.
+
+#### Reading and copying threads
+
+Inline threads are overlays, so point can't move into them and you can't
+select their text.  Instead:
+
+- **Click links.**  In inline threads, URLs (`https://`, `http://`,
+  `file://`) and paths to files that exist (absolute, `~/…`, or relative
+  to the repo, optionally with `:LINE`) are underlined.  `mouse-1` or
+  `mouse-2` opens them: URLs in your browser, files in Emacs at the
+  line.  `; o` does the same from the keyboard.
+- **Click the header** (`┌─ ● open · <id>`) to open the thread buffer.
+- **`; v` thread buffer.**  This shows the snippet and every comment as
+  real text, in `markdown-view-mode` if it's available (otherwise
+  read-only `text-mode`).  You can move, search, drag-select and copy
+  normally, and links work there too.  Keys:
+
+  | Key | Action |
+  |-----|--------|
+  | `r` | reply |
+  | `x` | resolve / reopen |
+  | `e` | edit the comment at point |
+  | `k` | delete |
+  | `w` | copy the comment at point |
+  | `o` / `RET` | open the link at point, or choose one from the thread |
+  | `n` / `p` | next / previous comment |
+  | `g` | reload |
+  | `q` | quit and restore your windows |
+
+  The buffer updates on its own when the thread changes, whether you
+  change it or an agent does.
+
+#### Reloading after an update
+
+After pulling changes or running `straight-rebuild-package`, run
+`M-x magit-review-reload` in your running Emacs.  It loads the newest
+code, rebuilds the keymaps and the `;` menu, clears cached badge counts,
+restarts live refresh, and re-renders every open Magit and thread
+buffer.
 
 ### Options
 

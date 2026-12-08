@@ -189,6 +189,9 @@ If nil, use `markdown-mode' when available, else `text-mode'."
 (defvar-local magit-review--merge nil
   "Non-nil if the current revision is a merge (combined diff).")
 
+(defvar-local magit-review-view--id nil
+  "Id of the thread shown in a thread buffer.")
+
 (defvar-local magit-review--threads nil
   "Threads rendered in the current buffer.")
 
@@ -295,6 +298,139 @@ plist (:path :old-path :section :lines)."
                   (goto-char bol)
                   (buffer-substring-no-properties (min (1+ bol) (pos-eol)) (pos-eol))))))
 
+;;;; Links
+
+(defconst magit-review--url-re
+  "\\(?:https?\\|file\\)://[^][ \t\n<>\"'`(){}|]+"
+  "Regexp matching URLs in comments.")
+
+(defconst magit-review--token-re "[^][ \t\n<>\"'`(){}|*]+"
+  "Regexp matching candidate file path tokens in comments.")
+
+(defun magit-review--path-target (token root)
+  "Return a link target if TOKEN names an existing local file.
+Relative paths are resolved against ROOT.  A trailing :LINE[:COL] is
+kept as the line to visit."
+  (let ((line nil))
+    (when (string-match "\\`\\(.+?\\):\\([0-9]+\\)\\(?::[0-9]+\\)?\\'" token)
+      (setq line (string-to-number (match-string 2 token))
+            token (match-string 1 token)))
+    (when (and (< (length token) 400)
+               (string-match-p "[^/.~]" token)
+               (not (string-prefix-p "//" token))
+               (or (string-match-p "\\`\\(?:~/\\|/\\|\\.\\.?/\\)" token)
+                   (string-search "/" token)
+                   (string-match-p "\\.[[:alnum:]]+\\'" token))
+               (not (file-remote-p token)))
+      (let ((file (expand-file-name token (or root default-directory))))
+        (when (and (not (file-remote-p file)) (file-exists-p file))
+          (list :file file :line line))))))
+
+(defun magit-review--find-links (text root)
+  "Return (BEG END TARGET) for URLs and existing file paths in TEXT.
+TARGET is (:url URL) or (:file FILE :line LINE); relative paths are
+resolved against ROOT."
+  (let (links)
+    (save-match-data
+      (let ((start 0))
+        (while (string-match magit-review--url-re text start)
+          (let* ((beg (match-beginning 0))
+                 (url (replace-regexp-in-string "[.,;:!?]+\\'" "" (match-string 0 text))))
+            (push (list beg (+ beg (length url)) (list :url url)) links)
+            (setq start (match-end 0)))))
+      (let ((start 0))
+        (while (string-match magit-review--token-re text start)
+          (let* ((beg (match-beginning 0))
+                 (raw (match-string 0 text))
+                 (token (replace-regexp-in-string "[.,;:!?]+\\'" "" raw)))
+            (setq start (match-end 0))
+            (unless (or (string-search "://" raw)
+                        (cl-some (lambda (l) (and (< beg (nth 1 l)) (> (+ beg (length token)) (car l))))
+                                 links))
+              (when-let* ((target (magit-review--path-target token root)))
+                (push (list beg (+ beg (length token)) target) links)))))))
+    (sort links (lambda (a b) (< (car a) (car b))))))
+
+(defun magit-review--link-label (target)
+  "Return a human label for link TARGET."
+  (pcase target
+    (`(:url ,url) url)
+    (`(:file ,file :line ,line)
+     (concat (abbreviate-file-name file) (if line (format ":%d" line) "")))))
+
+(defun magit-review--open-target (target)
+  "Open link TARGET: URLs in a browser, files (and file:// URLs) in Emacs."
+  (pcase target
+    (`(:url ,url)
+     (if (string-prefix-p "file://" url)
+         (find-file-other-window (url-unhex-string (string-remove-prefix "file://" url)))
+       (browse-url url)))
+    (`(:file ,file :line ,line)
+     (find-file-other-window file)
+     (when line
+       (goto-char (point-min))
+       (forward-line (1- line))))))
+
+(defvar magit-review-link-map (make-sparse-keymap)
+  "Keymap on links in threads, inline and in thread buffers.")
+
+(defvar magit-review-header-map (make-sparse-keymap)
+  "Keymap on inline thread headers.")
+
+(defun magit-review--event-property (event prop)
+  "Return text property PROP where mouse EVENT happened.
+Works for overlay strings as well as buffer text."
+  (let* ((posn (event-start event))
+         (str (posn-string posn)))
+    (or (and (consp str) (stringp (car str)) (cdr str)
+             (get-text-property (cdr str) prop (car str)))
+        (and (posn-point posn) (windowp (posn-window posn))
+             (with-current-buffer (window-buffer (posn-window posn))
+               (get-text-property (posn-point posn) prop))))))
+
+(defun magit-review-follow-link-at-mouse (event)
+  "Open the URL or file path clicked with EVENT."
+  (interactive "e")
+  (if-let* ((target (magit-review--event-property event 'magit-review-link)))
+      (magit-review--open-target target)
+    (user-error "No link here")))
+
+(defun magit-review-follow-link-at-point ()
+  "Open the URL or file path at point."
+  (interactive)
+  (if-let* ((target (get-text-property (point) 'magit-review-link)))
+      (magit-review--open-target target)
+    (user-error "No link at point")))
+
+(defun magit-review--linkify (text root)
+  "Return TEXT with URLs and existing paths made clickable.
+Relative paths are resolved against ROOT."
+  (let ((links (magit-review--find-links text root)))
+    (if (null links)
+        text
+      (let ((s (copy-sequence text)))
+        (pcase-dolist (`(,beg ,end ,target) links)
+          (add-face-text-property beg end 'link nil s)
+          (add-text-properties
+           beg end
+           (list 'magit-review-link target
+                 'mouse-face 'highlight
+                 'follow-link t
+                 'keymap magit-review-link-map
+                 'help-echo (concat "mouse-1: open " (magit-review--link-label target)))
+           s))
+        s))))
+
+(defun magit-review--clickable-header (text id)
+  "Make TEXT, the header of thread ID, open the thread buffer on click."
+  (add-text-properties 0 (length text)
+                       (list 'magit-review-thread-id id
+                             'mouse-face 'highlight
+                             'keymap magit-review-header-map
+                             'help-echo "mouse-1: view this thread in a buffer")
+                       text)
+  text)
+
 ;;;; Rendering
 
 (defun magit-review--author-face (author)
@@ -398,8 +534,11 @@ verbatim.  Explicit line breaks are always preserved."
          (id (propertize (plist-get thread :id) 'face 'magit-review-timestamp)))
     (if (not (magit-review--expanded-p thread))
         (let ((c (car comments)))
-          (list (concat ind (propertize "── " 'face 'magit-review-border) status outdated " · "
-                        id " · "
+          (list (concat ind
+                        (magit-review--clickable-header
+                         (concat (propertize "── " 'face 'magit-review-border) status outdated " · " id)
+                         (plist-get thread :id))
+                        " · "
                         (propertize (or (plist-get c :author) "?")
                                     'face (magit-review--author-face (plist-get c :author)))
                         ": " (magit-review--first-line (plist-get c :body) 60)
@@ -408,9 +547,12 @@ verbatim.  Explicit line breaks are always preserved."
                                         'face 'magit-review-timestamp)
                           ""))))
       (append
-       (list (concat ind (propertize "┌─ " 'face 'magit-review-border) status outdated
-                     " · " id
-                     (if note (propertize (concat " · " note) 'face 'magit-review-timestamp) "")))
+       (list (concat ind
+                     (magit-review--clickable-header
+                      (concat (propertize "┌─ " 'face 'magit-review-border) status outdated
+                              " · " id
+                              (if note (propertize (concat " · " note) 'face 'magit-review-timestamp) ""))
+                      (plist-get thread :id))))
        (when (and (plist-get thread :outdated) (plist-get thread :snippet))
          (cons (concat ind bar (propertize "originally:" 'face 'magit-review-snippet))
                (mapcar (lambda (l) (concat ind bar (propertize (concat "  " l) 'face 'magit-review-snippet)))
@@ -423,7 +565,8 @@ verbatim.  Explicit line breaks are always preserved."
                               (propertize (concat " · " (magit-review-format-age (plist-get c :created_at))
                                                   (if (plist-get c :edited_at) " (edited)" ""))
                                           'face 'magit-review-timestamp))
-                      (mapcar (lambda (l) (concat ind bar "  " l))
+                      (mapcar (lambda (l)
+                                (concat ind bar "  " (magit-review--linkify l magit-review--root)))
                               (magit-review--wrap-body (plist-get c :body)
                                                        magit-review--rendered-width))))
        (list (concat ind (propertize "└─" 'face 'magit-review-border)))))))
@@ -709,7 +852,8 @@ git failure cannot break Magit's own refresh."
           ((derived-mode-p 'magit-log-mode 'magit-status-mode) (magit-review--render-log))
           ((derived-mode-p 'magit-review-list-mode)
            (setq magit-review--rendered-stamp (magit-review--store-stamp magit-review--root))
-           (revert-buffer)))))
+           (revert-buffer))
+          (magit-review-view--id (magit-review--view-render)))))
 
 (defun magit-review--repo-buffers (root)
   "Return live Magit buffers showing reviews of ROOT."
@@ -739,11 +883,8 @@ git failure cannot break Magit's own refresh."
 
 ;;;; Modes
 
-(defvar-keymap magit-review-buffer-mode-map
-  :doc "Keymap active in Magit buffers showing reviews."
-  ";" #'magit-review-dispatch
-  "}" #'magit-review-next-thread
-  "{" #'magit-review-previous-thread)
+(defvar magit-review-buffer-mode-map (make-sparse-keymap)
+  "Keymap active in Magit buffers showing reviews.")
 
 (define-minor-mode magit-review-buffer-mode
   "Show and edit review threads in a Magit revision or diff buffer.
@@ -782,12 +923,15 @@ buffers, and open thread counts on commits in log and status buffers."
     (remove-hook 'magit-refresh-buffer-hook #'magit-review--refresh-buffer))
   (dolist (buf (buffer-list))
     (with-current-buffer buf
-      (when (derived-mode-p 'magit-mode)
+      (cond
+       ((derived-mode-p 'magit-mode)
         (if magit-review-mode
             (magit-review--refresh-buffer)
           (when magit-review-buffer-mode (magit-review-buffer-mode -1))
           (remove-overlays (point-min) (point-max) 'magit-review t)
-          (setq magit-review--root nil magit-review--target nil))))))
+          (setq magit-review--root nil magit-review--target nil)))
+       ((and magit-review-mode magit-review-view--id)
+        (with-demoted-errors "magit-review: %S" (magit-review--view-render)))))))
 
 ;;;; Thread lookup
 
@@ -824,7 +968,17 @@ buffers, and open thread counts on commits in log and status buffers."
             (magit-review--first-line (plist-get c :body) 50))))
 
 (defun magit-review--read-thread (prompt)
-  "Return the thread at point, or read one with PROMPT."
+  "Return the thread at point, or read one with PROMPT.
+In a thread buffer, return its thread, freshly read from disk."
+  (if magit-review-view--id
+      (or (nth 2 (condition-case nil
+                     (magit-review-find-thread magit-review--root magit-review-view--id)
+                   (magit-review-error nil)))
+          (user-error "Thread %s no longer exists" magit-review-view--id))
+    (magit-review--read-thread-1 prompt)))
+
+(defun magit-review--read-thread-1 (prompt)
+  "Return the thread at point in a Magit buffer, or read one with PROMPT."
   (magit-review--assert-target)
   (let* ((threads (magit-review--buffer-threads))
          (ids (magit-review--ids-at-point))
@@ -840,11 +994,28 @@ buffers, and open thread counts on commits in log and status buffers."
                (pick (completing-read prompt cands nil t nil nil (caar cands))))
           (cdr (assoc pick cands)))))))
 
-(defun magit-review--read-comment (thread prompt)
-  "Read a comment of THREAD with PROMPT, defaulting to your latest one."
-  (let ((comments (plist-get thread :comments)))
-    (if (null (cdr comments))
-        (car comments)
+(defun magit-review--read-comment (thread prompt &optional latest)
+  "Read a comment of THREAD with PROMPT, defaulting to your latest one.
+If LATEST, default to the latest comment by anyone instead.  In a
+thread buffer, the comment at point is used without asking."
+  (let* ((comments (plist-get thread :comments))
+         (at-point (and magit-review-view--id
+                        (get-text-property (point) 'magit-review-comment)))
+         (here (and at-point (cl-find at-point comments
+                                      :key (lambda (c) (plist-get c :id)) :test #'equal))))
+    (cond
+     (here here)
+     ((null (cdr comments))
+      (car comments))
+     (latest
+      (let* ((cands (mapcar (lambda (c)
+                              (cons (format "%s %s: %s" (plist-get c :id) (plist-get c :author)
+                                            (magit-review--first-line (plist-get c :body) 60))
+                                    c))
+                            comments))
+             (pick (completing-read prompt cands nil t nil nil (car (car (last cands))))))
+        (cdr (assoc pick cands))))
+     (t
       (let* ((cands (mapcar (lambda (c)
                               (cons (format "%s %s: %s" (plist-get c :id) (plist-get c :author)
                                             (magit-review--first-line (plist-get c :body) 60))
@@ -853,7 +1024,7 @@ buffers, and open thread counts on commits in log and status buffers."
              (mine (cl-find-if (lambda (e) (equal (plist-get (cdr e) :author) (magit-review--me)))
                                (reverse cands)))
              (pick (completing-read prompt cands nil t nil nil (car (or mine (car cands))))))
-        (cdr (assoc pick cands))))))
+        (cdr (assoc pick cands)))))))
 
 ;;;; Composing
 
@@ -861,10 +1032,8 @@ buffers, and open thread counts on commits in log and status buffers."
 (defvar-local magit-review--edit-winconf nil)
 (defvar-local magit-review--edit-root nil)
 
-(defvar-keymap magit-review-edit-mode-map
-  :doc "Keymap for `magit-review-edit-mode'."
-  "C-c C-c" #'magit-review-edit-finish
-  "C-c C-k" #'magit-review-edit-cancel)
+(defvar magit-review-edit-mode-map (make-sparse-keymap)
+  "Keymap for `magit-review-edit-mode'.")
 
 (define-minor-mode magit-review-edit-mode
   "Minor mode for composing review comments.
@@ -1297,19 +1466,209 @@ With prefix argument FORCE, append to an existing foreign hook."
                  "Removed magit-review post-rewrite hook"
                "No magit-review hook installed"))))
 
+;;;; Thread buffer
+
+(defvar-local magit-review-view--winconf nil
+  "Window configuration to restore when quitting a thread buffer.")
+
+(defvar magit-review-view-mode-map (make-sparse-keymap)
+  "Keymap for `magit-review-view-mode'.")
+
+(define-minor-mode magit-review-view-mode
+  "Minor mode for buffers showing one review thread as plain text.
+\\{magit-review-view-mode-map}"
+  :lighter " Thread"
+  :keymap magit-review-view-mode-map)
+
+(defun magit-review--view-major-mode ()
+  "Return the major mode for thread buffers."
+  (if (fboundp 'markdown-view-mode) 'markdown-view-mode 'text-mode))
+
+(defun magit-review--view-insert-linkified (text)
+  "Insert TEXT with clickable URLs and paths."
+  (insert (magit-review--linkify text magit-review--root)))
+
+(defun magit-review--view-insert (key review thread)
+  "Insert THREAD of REVIEW (stored under KEY) as Markdown text."
+  (let* ((target (plist-get review :target))
+         (anchor (plist-get thread :anchor))
+         (open (magit-review-open-p thread)))
+    (insert (format "# Thread %s · %s%s\n\n" (plist-get thread :id)
+                    (if open "open" "resolved")
+                    (if (plist-get thread :outdated) " · outdated" "")))
+    (insert (format "- %s: `%s` %s\n"
+                    (if (equal (plist-get target :type) "range") "Range" "Commit")
+                    (mapconcat (lambda (s) (substring s 0 (min 8 (length s))))
+                               (split-string key "\\.\\.") "..")
+                    (or (plist-get target :subject) "")))
+    (insert "- Anchor: ")
+    (magit-review--view-insert-linkified (magit-review-anchor-label anchor))
+    (insert "\n")
+    (unless open
+      (insert (format "- Resolved by %s %s\n" (or (plist-get thread :resolved_by) "?")
+                      (magit-review-format-age (plist-get thread :resolved_at)))))
+    (when-let* ((snippet (plist-get thread :snippet)))
+      (insert (if (plist-get thread :outdated) "\nOriginally commented code:\n" "\n")
+              "\n```diff\n" (string-join snippet "\n") "\n```\n"))
+    (dolist (c (plist-get thread :comments))
+      (let ((beg (point)))
+        (insert (format "\n## %s · %s%s\n\n" (or (plist-get c :author) "?")
+                        (magit-review-format-age (plist-get c :created_at))
+                        (if (plist-get c :edited_at) " (edited)" "")))
+        (magit-review--view-insert-linkified (or (plist-get c :body) ""))
+        (insert "\n")
+        (put-text-property beg (point) 'magit-review-comment (plist-get c :id))))))
+
+(defun magit-review--view-render ()
+  "Redraw the current thread buffer from disk, keeping point."
+  (let* ((entry (condition-case nil
+                    (magit-review-find-thread magit-review--root magit-review-view--id)
+                  (magit-review-error nil)))
+         (comment (get-text-property (point) 'magit-review-comment))
+         (offset (and comment
+                      (- (point) (or (previous-single-property-change
+                                      (1+ (point)) 'magit-review-comment)
+                                     (point-min)))))
+         (line (line-number-at-pos))
+         (col (current-column))
+         (inhibit-read-only t))
+    (setq magit-review--rendered-stamp (magit-review--store-stamp magit-review--root))
+    (erase-buffer)
+    (if entry
+        (apply #'magit-review--view-insert entry)
+      (insert (format "Thread %s no longer exists.\n" magit-review-view--id)))
+    (let ((start (and comment (text-property-any (point-min) (point-max)
+                                                 'magit-review-comment comment))))
+      (if start
+          (goto-char (min (+ start offset) (point-max)))
+        (goto-char (point-min))
+        (forward-line (1- line))
+        (move-to-column col)))
+    (set-buffer-modified-p nil)))
+
+;;;###autoload
+(defun magit-review-view-thread (&optional id)
+  "Show the thread at point (or thread ID) in a read-only buffer.
+There the thread is real text that can be searched, selected and
+copied, with clickable links.
+
+\\{magit-review-view-mode-map}"
+  (interactive)
+  (let* ((root (or magit-review--root (user-error "No review here")))
+         (id (or id (plist-get (magit-review--read-thread "View thread: ") :id)))
+         (winconf (current-window-configuration))
+         (buf (get-buffer-create (format "*magit-review: thread %s*" id))))
+    (with-current-buffer buf
+      (unless magit-review-view-mode
+        (let ((inhibit-read-only t))
+          (funcall (magit-review--view-major-mode)))
+        (magit-review-view-mode 1)
+        (setq buffer-read-only t)
+        (setq magit-review-view--winconf winconf))
+      (setq magit-review--root root
+            magit-review-view--id id
+            default-directory root)
+      (magit-review--view-render)
+      (goto-char (point-min)))
+    (pop-to-buffer buf '((display-buffer-reuse-window display-buffer-below-selected)
+                         (window-height . 0.45)))
+    buf))
+
+(defun magit-review-view-thread-at-mouse (event)
+  "Open the thread whose header was clicked with EVENT."
+  (interactive "e")
+  (let ((id (magit-review--event-property event 'magit-review-thread-id))
+        (win (posn-window (event-start event))))
+    (unless id (user-error "No thread here"))
+    (with-selected-window (if (windowp win) win (selected-window))
+      (magit-review-view-thread id))
+    (select-window (get-buffer-window (format "*magit-review: thread %s*" id)))))
+
+(defun magit-review-view-quit ()
+  "Close the thread buffer and restore the previous windows."
+  (interactive)
+  (let ((winconf magit-review-view--winconf)
+        (buf (current-buffer)))
+    (if (and (window-configuration-p winconf)
+             (frame-live-p (window-configuration-frame winconf)))
+        (set-window-configuration winconf)
+      (quit-window))
+    (kill-buffer buf)))
+
+(defun magit-review-view-refresh ()
+  "Reload the thread buffer from disk."
+  (interactive)
+  (magit-review--view-render))
+
+(defun magit-review--view-comment-starts ()
+  "Return the positions where comments start in a thread buffer."
+  (let ((p (point-min)) starts)
+    (while (setq p (text-property-not-all p (point-max) 'magit-review-comment nil))
+      (push (save-excursion (goto-char p) (skip-chars-forward "\n") (point)) starts)
+      (setq p (or (next-single-property-change p 'magit-review-comment) (point-max))))
+    (nreverse starts)))
+
+(defun magit-review-view-next-comment ()
+  "Move to the next comment in a thread buffer."
+  (interactive)
+  (if-let* ((pos (cl-find-if (lambda (p) (> p (point))) (magit-review--view-comment-starts))))
+      (goto-char pos)
+    (user-error "No next comment")))
+
+(defun magit-review-view-previous-comment ()
+  "Move to the previous comment in a thread buffer."
+  (interactive)
+  (if-let* ((pos (cl-find-if (lambda (p) (< p (point)))
+                             (reverse (magit-review--view-comment-starts)))))
+      (goto-char pos)
+    (user-error "No previous comment")))
+
+;;;; Copying and links
+
+(defun magit-review-copy-comment ()
+  "Copy a comment of the thread at point to the kill ring.
+With several comments, ask which, defaulting to the latest.  In a
+thread buffer, copy the comment at point."
+  (interactive)
+  (let* ((thread (magit-review--read-thread "Copy from thread: "))
+         (comment (magit-review--read-comment thread "Copy comment: " t))
+         (body (plist-get comment :body)))
+    (kill-new body)
+    (message "Copied comment by %s (%d characters)" (plist-get comment :author) (length body))))
+
+(defun magit-review--thread-links (thread)
+  "Return the distinct link targets in THREAD's comments, in order."
+  (let (targets)
+    (dolist (c (plist-get thread :comments))
+      (pcase-dolist (`(,_ ,_ ,target) (magit-review--find-links (or (plist-get c :body) "")
+                                                                magit-review--root))
+        (cl-pushnew target targets :test #'equal)))
+    (nreverse targets)))
+
+(defun magit-review-open-link ()
+  "Open a URL or local file path mentioned in the thread at point.
+Open it directly if there is only one, otherwise choose with
+completion.  In a thread buffer, a link at point is opened directly."
+  (interactive)
+  (if-let* ((here (get-text-property (point) 'magit-review-link)))
+      (magit-review--open-target here)
+    (let* ((thread (magit-review--read-thread "Open link from thread: "))
+           (targets (magit-review--thread-links thread)))
+      (pcase targets
+        ('nil (user-error "No links or existing file paths in thread %s" (plist-get thread :id)))
+        (`(,one) (magit-review--open-target one))
+        (_ (let* ((cands (mapcar (lambda (tg) (cons (magit-review--link-label tg) tg)) targets))
+                  (pick (completing-read "Open: " cands nil t nil nil (caar cands))))
+             (magit-review--open-target (cdr (assoc pick cands)))))))))
+
 ;;;; Thread list
 
 (defvar-local magit-review-list--root nil)
 (defvar-local magit-review-list--all nil)
 (defvar-local magit-review-list--awaiting nil)
 
-(defvar-keymap magit-review-list-mode-map
-  :doc "Keymap for `magit-review-list-mode'."
-  :parent tabulated-list-mode-map
-  "RET" #'magit-review-list-visit
-  "a" #'magit-review-list-toggle-all
-  "r" #'magit-review-list-toggle-awaiting
-  "x" #'magit-review-list-toggle-resolved)
+(defvar magit-review-list-mode-map (make-sparse-keymap)
+  "Keymap for `magit-review-list-mode'.")
 
 (define-derived-mode magit-review-list-mode tabulated-list-mode "Review Threads"
   "List review threads of a repository."
@@ -1417,7 +1776,10 @@ With prefix argument FORCE, append to an existing foreign hook."
     ("x" "Resolve / reopen" magit-review-toggle-resolved)
     ("e" "Edit comment" magit-review-edit)
     ("k" "Delete" magit-review-delete)
-    ("TAB" "Expand / collapse" magit-review-toggle-thread)]
+    ("TAB" "Expand / collapse" magit-review-toggle-thread)
+    ("v" "View in buffer" magit-review-view-thread)
+    ("w" "Copy comment" magit-review-copy-comment)
+    ("o" "Open link" magit-review-open-link)]
    ["Navigate"
     ("n" "Next thread" magit-review-next-thread :transient t)
     ("p" "Previous thread" magit-review-previous-thread :transient t)
@@ -1428,6 +1790,65 @@ With prefix argument FORCE, append to an existing foreign hook."
    ["Rewrites"
     ("R" "Re-anchor rewritten" magit-review-reanchor)
     ("H" "Install git hook" magit-review-install-hook)]])
+
+;;;; Keys and reloading
+
+;; Keymaps are filled here, at top level, rather than in their
+;; definitions: `defvar' does not re-evaluate, so this way reloading the
+;; file (see `magit-review-reload') updates keymaps already in use.
+
+(keymap-set magit-review-buffer-mode-map ";" #'magit-review-dispatch)
+(keymap-set magit-review-buffer-mode-map "}" #'magit-review-next-thread)
+(keymap-set magit-review-buffer-mode-map "{" #'magit-review-previous-thread)
+
+(keymap-set magit-review-edit-mode-map "C-c C-c" #'magit-review-edit-finish)
+(keymap-set magit-review-edit-mode-map "C-c C-k" #'magit-review-edit-cancel)
+
+(set-keymap-parent magit-review-list-mode-map tabulated-list-mode-map)
+(keymap-set magit-review-list-mode-map "RET" #'magit-review-list-visit)
+(keymap-set magit-review-list-mode-map "a" #'magit-review-list-toggle-all)
+(keymap-set magit-review-list-mode-map "r" #'magit-review-list-toggle-awaiting)
+(keymap-set magit-review-list-mode-map "x" #'magit-review-list-toggle-resolved)
+
+(keymap-set magit-review-view-mode-map "r" #'magit-review-reply)
+(keymap-set magit-review-view-mode-map "x" #'magit-review-toggle-resolved)
+(keymap-set magit-review-view-mode-map "e" #'magit-review-edit)
+(keymap-set magit-review-view-mode-map "k" #'magit-review-delete)
+(keymap-set magit-review-view-mode-map "w" #'magit-review-copy-comment)
+(keymap-set magit-review-view-mode-map "o" #'magit-review-open-link)
+(keymap-set magit-review-view-mode-map "RET" #'magit-review-open-link)
+(keymap-set magit-review-view-mode-map "n" #'magit-review-view-next-comment)
+(keymap-set magit-review-view-mode-map "p" #'magit-review-view-previous-comment)
+(keymap-set magit-review-view-mode-map "g" #'magit-review-view-refresh)
+(keymap-set magit-review-view-mode-map "q" #'magit-review-view-quit)
+
+(keymap-set magit-review-link-map "<mouse-1>" #'magit-review-follow-link-at-mouse)
+(keymap-set magit-review-link-map "<mouse-2>" #'magit-review-follow-link-at-mouse)
+(keymap-set magit-review-link-map "RET" #'magit-review-follow-link-at-point)
+(keymap-set magit-review-header-map "<mouse-1>" #'magit-review-view-thread-at-mouse)
+(keymap-set magit-review-header-map "<mouse-2>" #'magit-review-view-thread-at-mouse)
+
+;;;###autoload
+(defun magit-review-reload ()
+  "Reload magit-review into the running Emacs.
+Use this after editing the package or `straight-rebuild-package': it
+loads the newest of each file's source and byte-code, then re-renders
+all open Magit and thread buffers with the new code."
+  (interactive)
+  (let ((load-prefer-newer t))
+    (load "magit-review-core" nil t)
+    (load "magit-review" nil t))
+  (message "magit-review reloaded"))
+
+(defun magit-review--after-load ()
+  "Drop cached state and re-render open buffers after (re)loading."
+  (clrhash magit-review--count-cache)
+  (setq magit-review--pending-jump nil)
+  (when (bound-and-true-p magit-review-mode)
+    ;; Restart the timer and re-add the hook so both use this file's code.
+    (magit-review-mode 1)))
+
+(magit-review--after-load)
 
 (provide 'magit-review)
 ;;; magit-review.el ends here

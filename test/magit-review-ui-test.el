@@ -471,5 +471,190 @@
      (magit-review-cycle-navigation-scope)
      (should (eq magit-review-navigation-scope 'all)))))
 
+(defun magit-review-test--overlay-string (regexp)
+  "Return the review after-string (with properties) matching REGEXP."
+  (cl-some (lambda (ov)
+             (let ((s (overlay-get ov 'after-string)))
+               (and s (string-match-p regexp s) s)))
+           (overlays-in (point-min) (point-max))))
+
+(defun magit-review-test--click (string pos &optional window)
+  "Return a mouse-1 event on POS of overlay STRING in WINDOW."
+  (list 'mouse-1 (list (or window (selected-window)) (point) '(0 . 0) 0
+                       (cons string pos) nil '(0 . 0) nil '(0 . 0) '(1 . 1))))
+
+(ert-deftest magit-review-ui-find-links ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "src/a.el" "x\n")
+   (let* ((root default-directory)
+          (abs (expand-file-name "src/a.el" root))
+          (text (concat "See https://example.com/x?y=1. Also [doc](https://ex.org/d) and "
+                        "file:///tmp/r.txt, `src/a.el:12`, " abs " and src/missing.el, "
+                        "/ssh:host:/etc/passwd, and/or e.g. /"))
+          (links (mapcar #'caddr (magit-review--find-links text root))))
+     (should (equal links
+                    (list '(:url "https://example.com/x?y=1")
+                          '(:url "https://ex.org/d")
+                          '(:url "file:///tmp/r.txt")
+                          (list :file abs :line 12)
+                          (list :file abs :line nil)))))))
+
+(ert-deftest magit-review-ui-clickable-overlays ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (let ((id (plist-get (magit-review-test--add
+                         '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))
+                         "Details at https://example.com/report and a.txt:3") :id))
+         opened)
+     (with-current-buffer (magit-review-test--show "HEAD")
+       (let* ((s (magit-review-test--overlay-string "example"))
+              (url-pos (string-match "https://" s))
+              (path-pos (string-match "a\\.txt:3" s))
+              (header-pos (string-match (regexp-quote id) s)))
+         (should (equal (get-text-property url-pos 'magit-review-link s)
+                        '(:url "https://example.com/report")))
+         (should (eq (get-text-property url-pos 'keymap s) magit-review-link-map))
+         (should (eq (get-text-property url-pos 'mouse-face s) 'highlight))
+         (should (equal (get-text-property path-pos 'magit-review-link s)
+                        (list :file (expand-file-name "a.txt" default-directory) :line 3)))
+         (should (equal (get-text-property header-pos 'magit-review-thread-id s) id))
+         (should (eq (lookup-key magit-review-link-map [mouse-1]) #'magit-review-follow-link-at-mouse))
+         ;; Clicking a link inside the overlay string opens it.
+         (cl-letf (((symbol-function 'browse-url) (lambda (url &rest _) (setq opened url))))
+           (magit-review-follow-link-at-mouse (magit-review-test--click s url-pos)))
+         (should (equal opened "https://example.com/report"))
+         ;; Clicking the header opens the thread buffer.
+         (magit-review-view-thread-at-mouse
+          (magit-review-test--click s header-pos (get-buffer-window (current-buffer))))
+         (should (equal (buffer-name (window-buffer (selected-window)))
+                        (format "*magit-review: thread %s*" id))))))))
+
+(ert-deftest magit-review-ui-thread-buffer ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (let* ((root default-directory)
+          (id (plist-get (magit-review-add-thread
+                          root (magit-review-commit-target root "HEAD")
+                          '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))
+                          "First: see https://example.com/one" "Claude" '("+TWO"))
+                         :id))
+          magit-buf view)
+     (magit-review-add-reply root id "Second, mine" "Tester")
+     (setq magit-buf (magit-review-test--show "HEAD"))
+     (with-current-buffer magit-buf
+       (magit-review-test--goto "^\\+TWO")
+       ;; `; w' from the Magit line defaults to the latest comment.
+       (cl-letf (((symbol-function 'completing-read)
+                  (lambda (_p _c &optional _pr _m _i _h def) def)))
+         (magit-review-copy-comment))
+       (should (equal (current-kill 0) "Second, mine"))
+       ;; `; o' with one link opens it directly.
+       (let (opened)
+         (cl-letf (((symbol-function 'browse-url) (lambda (url &rest _) (setq opened url))))
+           (magit-review-open-link))
+         (should (equal opened "https://example.com/one")))
+       (setq view (magit-review-view-thread)))
+     (with-current-buffer view
+       (should magit-review-view-mode)
+       (should buffer-read-only)
+       (should (eq (window-buffer (selected-window)) view))
+       (let ((text (buffer-string)))
+         (should (string-match-p (concat "# Thread " id " · open") text))
+         (should (string-match-p "```diff\n\\+TWO\n```" text))
+         (should (string-match-p "## Claude · " text))
+         (should (string-match-p "First: see https://example.com/one" text)))
+       ;; Real text: point moves into comments, n/p jump between them.
+       (goto-char (point-min))
+       (magit-review-view-next-comment)
+       (should (looking-at "## Claude"))
+       (magit-review-view-next-comment)
+       (should (looking-at "## Tester"))
+       (magit-review-view-previous-comment)
+       (should (looking-at "## Claude"))
+       ;; Copy the comment at point, open the link at point.
+       (forward-line 2)
+       (magit-review-copy-comment)
+       (should (equal (current-kill 0) "First: see https://example.com/one"))
+       (search-forward "https://")
+       (should (get-text-property (point) 'magit-review-link))
+       (let (opened)
+         (cl-letf (((symbol-function 'browse-url) (lambda (url &rest _) (setq opened url))))
+           (magit-review-open-link))
+         (should (equal opened "https://example.com/one")))
+       ;; Reply from the thread buffer; it refreshes with the new comment.
+       (with-current-buffer (magit-review-reply)
+         (insert "Third, from the view")
+         (magit-review-edit-finish))
+       (should (string-match-p "Third, from the view" (buffer-string)))
+       ;; An external writer (an agent) is picked up by the poll timer.
+       (magit-review-add-reply root id "Fourth, from an agent" "Agent")
+       (set-file-times (magit-review-store-dir root) (time-add nil 5))
+       (magit-review--poll)
+       (should (string-match-p "Fourth, from an agent" (buffer-string)))
+       ;; Resolve from the view.
+       (magit-review-toggle-resolved)
+       (should (string-match-p (concat "# Thread " id " · resolved") (buffer-string)))
+       ;; Quit restores the Magit window.
+       (magit-review-view-quit))
+     (should-not (buffer-live-p view))
+     (should (eq (window-buffer (selected-window)) magit-buf)))))
+
+(ert-deftest magit-review-ui-open-link-choices ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (magit-review-test--add '(:kind "commit")
+                           "Two places: https://a.example/x and a.txt, also https://a.example/x")
+   (with-current-buffer (magit-review-test--show "HEAD")
+     (goto-char (point-min))
+     (let (offered opened)
+       (cl-letf (((symbol-function 'completing-read)
+                  (lambda (_p cands &rest _) (setq offered (mapcar #'car cands)) (car (last offered))))
+                 ((symbol-function 'find-file-other-window) (lambda (f &rest _) (setq opened f))))
+         (magit-review-open-link))
+       (should (equal offered (list "https://a.example/x"
+                                    (abbreviate-file-name (expand-file-name "a.txt" default-directory)))))
+       (should (equal opened (expand-file-name "a.txt" default-directory)))))))
+
+(ert-deftest magit-review-ui-live-reload ()
+  (magit-review-test-with-magit
+   (let ((commit (magit-review-test--setup)))
+     (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))
+                             (concat "A long agent paragraph " (string-join (make-list 40 "word") " ")))
+     (magit-log-setup-buffer (list "main") nil nil)
+     (let ((rev (magit-review-test--show "HEAD"))
+           (log (magit-get-mode-buffer 'magit-log-mode)))
+       ;; Simulate state from an older version of the package.
+       (keymap-unset magit-review-buffer-mode-map "}" t)
+       (keymap-unset magit-review-view-mode-map "o" t)
+       (puthash "stale" '(old . format) magit-review--count-cache)
+       (setq magit-review--pending-jump (list rev 'next "deadbeef"))
+       (with-current-buffer rev (remove-overlays (point-min) (point-max) 'magit-review t))
+       (magit-review-reload)
+       (should (eq (keymap-lookup magit-review-buffer-mode-map "}") #'magit-review-next-thread))
+       (should (eq (keymap-lookup magit-review-view-mode-map "o") #'magit-review-open-link))
+       (should-not (gethash "stale" magit-review--count-cache))
+       (should-not magit-review--pending-jump)
+       (should (transient-get-suffix 'magit-review-dispatch "v"))
+       (should (transient-get-suffix 'magit-review-dispatch "s"))
+       ;; Open buffers are re-rendered with the new code.
+       (with-current-buffer rev
+         (let ((s (magit-review-test--overlay-string "agent paragraph")))
+           (should s)
+           ;; Prose is still wrapped and the header is clickable.
+           (should (> (length (split-string s "\n")) 4))
+           (should (equal (get-text-property (string-match "┌" s) 'magit-review-thread-id s)
+                          (plist-get (car (magit-review-test-threads)) :id)))))
+       (with-current-buffer log
+         (should (equal (cdr (car (magit-review-test--after-strings))) " ●1")))
+       ;; Scope cycling and navigation still work.
+       (let ((magit-review-navigation-scope 'all))
+         (magit-review-cycle-navigation-scope)
+         (should (eq magit-review-navigation-scope 'open)))
+       (with-current-buffer rev
+         (goto-char (point-min))
+         (magit-review-next-thread)
+         (should (looking-at "\\+TWO"))
+         (should (equal (plist-get magit-review--target :tip) commit)))))))
+
 (provide 'magit-review-ui-test)
 ;;; magit-review-ui-test.el ends here
