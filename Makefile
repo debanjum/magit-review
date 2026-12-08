@@ -1,0 +1,33 @@
+EMACS ?= emacs
+# Where to find magit and its dependencies: a straight.el build tree if
+# there is one, else the packages installed with package.el.  Override
+# e.g. with MAGIT_LOAD_PATH="-L ...".
+STRAIGHT_BUILD ?= $(HOME)/.emacs.d/straight/build
+MAGIT_DEPS = magit magit-section transient with-editor compat llama cond-let dash
+MAGIT_LOAD_PATH ?= $(or $(strip $(foreach d,$(MAGIT_DEPS),$(if $(wildcard $(STRAIGHT_BUILD)/$(d)),-L $(STRAIGHT_BUILD)/$(d)))),--eval "(package-activate-all)")
+
+# Dependencies come first so that this checkout shadows any installed copy.
+BATCH = $(EMACS) -Q --batch $(MAGIT_LOAD_PATH) -L . -L test
+
+ELS = $(wildcard magit-review*.el)
+
+.PHONY: all compile test test-core test-ui clean
+
+all: compile test
+
+compile:
+	$(BATCH) --eval "(setq byte-compile-error-on-warn t)" -f batch-byte-compile $(ELS)
+
+TESTS = $(wildcard test/*-test.el)
+
+test-core:
+	$(BATCH) -l test/magit-review-core-test.el -f ert-run-tests-batch-and-exit
+
+test-ui:
+	$(BATCH) -l test/magit-review-ui-test.el -f ert-run-tests-batch-and-exit
+
+test:
+	$(BATCH) $(foreach t,$(TESTS),-l $(t)) -f ert-run-tests-batch-and-exit
+
+clean:
+	rm -f *.elc test/*.elc

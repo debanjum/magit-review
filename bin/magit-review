@@ -1,0 +1,22 @@
+#!/bin/sh
+# magit-review: daemonless CLI for local per-commit review threads.
+# Runs magit-review-cli.el in `emacs --batch`; see `magit-review help`.
+
+# Resolve this script through symlinks to find the package directory.
+self="$0"
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in
+    /*) self="$link" ;;
+    *) self="$(dirname "$self")/$link" ;;
+  esac
+done
+bindir=$(cd "$(dirname "$self")" && pwd -P)
+lispdir=$(dirname "$bindir")
+
+MAGIT_REVIEW_BIN="$bindir/magit-review"
+export MAGIT_REVIEW_BIN
+
+exec "${MAGIT_REVIEW_EMACS:-emacs}" -Q --batch \
+  --eval "(setq load-prefer-newer t)" \
+  -L "$lispdir" -l magit-review-cli -f magit-review-cli-main -- "$@"

@@ -1,0 +1,448 @@
+;;; magit-review-core-test.el --- Tests for the core and CLI -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Run with "make test".  These tests need only Emacs and git.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'magit-review-core)
+(require 'magit-review-test-helpers)
+
+(defconst magit-review-test-base
+  (magit-review-test-lines "one" "two" "three" "four" "five" "six" "seven" "eight"))
+
+;;;; Pure functions
+
+(ert-deftest magit-review-json-roundtrip ()
+  (let* ((value (list :version 1
+                      :threads (list (list :id "abc" :outdated nil :snippet nil
+                                           :anchor (list :kind "line" :old nil
+                                                         :new (list :start 1 :end 2))
+                                           :comments (list (list :body "ünï \"q\"\n✓\ttab"
+                                                                 :edited_at nil))))))
+         (text (magit-review-json-encode value)))
+    (should (string-match-p "\"outdated\": false" text))
+    (should (string-match-p "\"snippet\": \\[\\]" text))
+    (should (string-match-p "\"old\": null" text))
+    (should (equal (magit-review-json-decode text) value))))
+
+(ert-deftest magit-review-map-line-through-hunks ()
+  ;; Insert 2 lines after line 1, replace line 5 with 3 lines, delete line 8.
+  (let ((hunks '((1 0 2 2) (5 1 7 3) (8 1 11 0))))
+    (should (equal (magit-review-map-line hunks 1) '(1)))
+    (should (equal (magit-review-map-line hunks 2) '(4)))
+    (should (equal (magit-review-map-line hunks 4) '(6)))
+    (should (equal (cdr (magit-review-map-line hunks 5)) t))
+    (should (equal (magit-review-map-line hunks 6) '(10)))
+    (should (equal (cdr (magit-review-map-line hunks 8)) t))
+    (should (equal (magit-review-map-line hunks 9) '(12)))
+    ;; Ranges: unchanged, touching a change, and with an insertion inside.
+    (should (equal (magit-review-map-range hunks '(:start 2 :end 4))
+                   '((:start 4 :end 6))))
+    (should (cdr (magit-review-map-range hunks '(:start 4 :end 6))))
+    (should (cdr (magit-review-map-range '((2 0 3 1)) '(:start 1 :end 3))))
+    (should-not (cdr (magit-review-map-range '((3 0 4 1)) '(:start 1 :end 3))))))
+
+(ert-deftest magit-review-parse-diff-numbers ()
+  (let* ((files (magit-review-parse-diff
+                 (concat "diff --git a.txt a.txt\nindex 1..2 100644\n--- a.txt\n+++ a.txt\n"
+                         "@@ -1,3 +1,3 @@ ctx\n one\n-two\n+TWO\n three\n"
+                         "diff --git old name.txt new name.txt\nsimilarity index 90%\n"
+                         "rename from old name.txt\nrename to new name.txt\n"
+                         "--- old name.txt\t\n+++ new name.txt\t\n@@ -1 +1,2 @@\n x\n+y\n")))
+         (a (car files))
+         (b (cadr files)))
+    (should (equal (plist-get a :path) "a.txt"))
+    (should (equal (mapcar (lambda (l) (list (plist-get l :kind) (plist-get l :old) (plist-get l :new)))
+                           (magit-review-diff-file-lines a))
+                   '((?\s 1 1) (?- 2 nil) (?+ nil 2) (?\s 3 3))))
+    (should (equal (plist-get b :status) "renamed"))
+    (should (equal (plist-get b :old-path) "old name.txt"))
+    (should (equal (plist-get b :path) "new name.txt"))))
+
+;;;; Store
+
+(ert-deftest magit-review-store-is-hidden-and-threads-work ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "init" "a.txt" magit-review-test-base)
+   (let* ((root default-directory)
+          (target (magit-review-commit-target root "HEAD"))
+          (res (magit-review-make-line-anchor root target "a.txt" 2 3))
+          (th (magit-review-add-thread root target (car res) "first" "me" (cdr res))))
+     (should (equal (magit-review-test-git "status" "--porcelain") ""))
+     (should (file-exists-p (expand-file-name ".review/README.md" root)))
+     ;; Root commit: base is nil and everything is an added line.
+     (should (null (plist-get target :base)))
+     (should (equal (plist-get (car res) :new) '(:start 2 :end 3)))
+     (should (equal (cdr res) '("+two" "+three")))
+     (magit-review-add-reply root (substring (plist-get th :id) 0 5) "second" "agent")
+     (magit-review-set-status root (plist-get th :id) "resolved" "agent")
+     (let* ((saved (car (magit-review-test-threads)))
+            (cid (plist-get (cadr (plist-get saved :comments)) :id)))
+       (should (equal (plist-get saved :status) "resolved"))
+       (should (equal (plist-get saved :resolved_by) "agent"))
+       (should (equal (mapcar (lambda (c) (plist-get c :author)) (plist-get saved :comments))
+                      '("me" "agent")))
+       (magit-review-edit-comment root cid "second, edited")
+       (should (equal (plist-get (cadr (plist-get (car (magit-review-test-threads)) :comments)) :body)
+                      "second, edited"))
+       (should (eq (magit-review-delete-id root cid) 'comment))
+       (should (= 1 (length (plist-get (car (magit-review-test-threads)) :comments))))
+       (should (eq (magit-review-delete-id root (plist-get th :id)) 'thread))
+       ;; The file goes away with its last thread.
+       (should-not (magit-review-list-keys root))))))
+
+(ert-deftest magit-review-lock-is-exclusive-and-stale-locks-break ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "init" "a.txt" "x\n")
+   (let* ((root default-directory)
+          (lock (expand-file-name ".review/.lock" root)))
+     (magit-review-with-lock root
+       (should (file-directory-p lock))
+       ;; Re-entrant in the same process.
+       (magit-review-with-lock root (should t)))
+     (should-not (file-exists-p lock))
+     ;; Another holder: we time out.
+     (make-directory lock)
+     (let ((magit-review-lock-timeout 0.2))
+       (should-error (magit-review-with-lock root t) :type 'magit-review-error))
+     ;; Old enough: considered stale and broken.
+     (set-file-times lock (time-subtract nil 3600))
+     (should (eq 'ok (magit-review-with-lock root 'ok))))))
+
+;;;; Rewrites
+
+(defun magit-review-test--setup-review ()
+  "Create a two-commit history with threads on HEAD.  Return thread ids."
+  (magit-review-test-commit "base" "a.txt" magit-review-test-base)
+  (magit-review-test-commit "change a"
+                            "a.txt" (magit-review-test-lines "one" "two" "THREE" "four" "five"
+                                                             "six" "SEVEN" "eight"))
+  (let* ((root default-directory)
+         (target (magit-review-commit-target root "HEAD")))
+    (cl-flet ((add (start end side body)
+                (let ((res (magit-review-make-line-anchor root target "a.txt" start end side)))
+                  (plist-get (magit-review-add-thread root target (car res) body "me" (cdr res))
+                             :id))))
+      (list :three (add 3 3 'new "on THREE")
+            :old-three (add 3 3 'old "on removed three")
+            :seven (add 7 7 'new "on SEVEN")
+            :context (add 5 6 'new "on five-six")
+            :file (plist-get (magit-review-add-thread
+                              root target (list :kind "file" :path "a.txt" :old_path "a.txt")
+                              "file note" "me")
+                             :id)
+            :commit (plist-get (magit-review-add-thread root target (list :kind "commit")
+                                                        "overall" "me")
+                               :id)))))
+
+(defun magit-review-test--thread (id)
+  "Return the saved thread ID."
+  (nth 2 (magit-review-find-thread default-directory id)))
+
+(ert-deftest magit-review-amend-shifts-and-marks-outdated ()
+  (magit-review-test-with-repo
+   (let* ((ids (magit-review-test--setup-review))
+          (old (magit-review-test-git "rev-parse" "HEAD"))
+          ;; Insert two lines at the top and change SEVEN.
+          (new (magit-review-test-amend
+                "a.txt" (magit-review-test-lines "zero" "zero.5" "one" "two" "THREE" "four"
+                                                 "five" "six" "SEVEN!" "eight")))
+          (results (magit-review-apply-rewrites default-directory (list (cons old new)))))
+     (should (equal (mapcar #'cadr results) (list new)))
+     (should-not (file-exists-p (magit-review--key-file default-directory old)))
+     (let ((three (magit-review-test--thread (plist-get ids :three)))
+           (old-three (magit-review-test--thread (plist-get ids :old-three)))
+           (seven (magit-review-test--thread (plist-get ids :seven)))
+           (context (magit-review-test--thread (plist-get ids :context))))
+       (should (equal (plist-get (plist-get three :anchor) :new) '(:start 5 :end 5)))
+       (should-not (plist-get three :outdated))
+       ;; The base did not change, so removed-line anchors stay put.
+       (should (equal (plist-get (plist-get old-three :anchor) :old) '(:start 3 :end 3)))
+       (should-not (plist-get old-three :outdated))
+       (should (plist-get seven :outdated))
+       (should (equal (plist-get (plist-get context :anchor) :new) '(:start 7 :end 8)))
+       (should-not (plist-get context :outdated))
+       (should (equal (plist-get (car (plist-get three :history)) :from) old))
+       (should-not (plist-get (magit-review-test--thread (plist-get ids :file)) :outdated))
+       (should-not (plist-get (magit-review-test--thread (plist-get ids :commit)) :outdated))))))
+
+(ert-deftest magit-review-rebase-onto-changed-base ()
+  (magit-review-test-with-repo
+   (let* ((ids (magit-review-test--setup-review))
+          (old (magit-review-test-git "rev-parse" "HEAD")))
+     ;; Change the base commit (prepend a line), then replay the reviewed
+     ;; commit on top: both the old and the new side shift by one.
+     (magit-review-test-git "checkout" "-q" "-b" "tmp" "HEAD~1")
+     (magit-review-test-commit "prepend" "a.txt" (concat "zero\n" magit-review-test-base))
+     (magit-review-test-git "checkout" "-q" "main")
+     (cl-incf magit-review-test-date 60)
+     (magit-review-test-git "rebase" "-q" "tmp")
+     (let ((new (magit-review-test-git "rev-parse" "HEAD")))
+       (should-not (equal old new))
+       ;; No hook installed: detect the rewrite from author identity/date.
+       (should (equal (magit-review-detect-rewrites default-directory)
+                      (list (cons old new))))
+       (magit-review-apply-rewrites default-directory (magit-review-detect-rewrites default-directory))
+       (let ((three (magit-review-test--thread (plist-get ids :three)))
+             (old-three (magit-review-test--thread (plist-get ids :old-three))))
+         (should (equal (plist-get (plist-get three :anchor) :new) '(:start 4 :end 4)))
+         (should (equal (plist-get (plist-get old-three :anchor) :old) '(:start 4 :end 4)))
+         (should-not (plist-get three :outdated))
+         (should-not (plist-get old-three :outdated)))
+       ;; Nothing left to detect.
+       (should-not (magit-review-detect-rewrites default-directory))))))
+
+(ert-deftest magit-review-squash-merges-reviews ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" magit-review-test-base)
+   (let* ((root default-directory)
+          (c1 (magit-review-test-commit "one" "b.txt" "b1\nb2\n"))
+          (_ (magit-review-add-thread root (magit-review-commit-target root c1)
+                                      (car (magit-review-make-line-anchor
+                                            root (magit-review-commit-target root c1) "b.txt" 2))
+                                      "on b2" "me"))
+          (c2 (magit-review-test-commit "two" "c.txt" "c1\n"))
+          (_ (magit-review-add-thread root (magit-review-commit-target root c2)
+                                      (list :kind "commit") "on two" "me")))
+     (magit-review-test-git "reset" "-q" "--soft" "HEAD~2")
+     (let ((s (magit-review-test-commit "squashed")))
+       (magit-review-apply-rewrites root (list (cons c1 s) (cons c2 s)))
+       (should (equal (magit-review-list-keys root) (list s)))
+       (let ((threads (magit-review-test-threads s)))
+         (should (= 2 (length threads)))
+         (should (equal (plist-get (plist-get (car threads) :anchor) :new) '(:start 2 :end 2)))
+         (should-not (cl-some (lambda (th) (plist-get th :outdated)) threads)))))))
+
+(ert-deftest magit-review-rename-follows-file ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" magit-review-test-base)
+   (let* ((root default-directory)
+          (c (magit-review-test-commit "edit" "a.txt" (concat magit-review-test-base "nine\n")))
+          (target (magit-review-commit-target root c))
+          (res (magit-review-make-line-anchor root target "a.txt" 9)))
+     (magit-review-add-thread root target (car res) "on nine" "me")
+     ;; Amend to rename the file as well.
+     (magit-review-test-git "mv" "a.txt" "renamed.txt")
+     (let* ((new (magit-review-test-amend))
+            (_ (magit-review-apply-rewrites root (list (cons c new))))
+            (th (car (magit-review-test-threads new))))
+       (should (equal (plist-get (plist-get th :anchor) :path) "renamed.txt"))
+       (should (equal (plist-get (plist-get th :anchor) :new) '(:start 9 :end 9)))
+       (should-not (plist-get th :outdated))))))
+
+(ert-deftest magit-review-range-targets ()
+  (magit-review-test-with-repo
+   (let* ((root default-directory)
+          (base (magit-review-test-commit "base" "a.txt" magit-review-test-base))
+          (c1 (magit-review-test-commit "c1" "b.txt" "b\n"))
+          (_c2 (magit-review-test-commit "c2" "a.txt" (concat magit-review-test-base "nine\n")))
+          (range (magit-review-resolve-target root "HEAD~2..HEAD")))
+     (should (equal (plist-get range :type) "range"))
+     (should (equal (plist-get range :base) base))
+     ;; A one-commit range is the commit itself.
+     (should (equal (plist-get (magit-review-resolve-target root "HEAD~2..HEAD~1") :type) "commit"))
+     (should (equal (plist-get (magit-review-resolve-target root (concat c1 "^-")) :tip) c1))
+     (let ((res (magit-review-make-line-anchor root range "a.txt" 9)))
+       (magit-review-add-thread root range (car res) "range note" "me"))
+     (let* ((old-tip (plist-get range :tip))
+            (new-tip (magit-review-test-amend "a.txt" (concat "zero\n" magit-review-test-base "nine\n"))))
+       (magit-review-apply-rewrites root (list (cons old-tip new-tip)))
+       (let ((th (car (magit-review-test-threads (concat base ".." new-tip)))))
+         (should (equal (plist-get (plist-get th :anchor) :new) '(:start 10 :end 10)))
+         (should-not (plist-get th :outdated)))))))
+
+;;;; CLI
+
+(ert-deftest magit-review-cli-roundtrip ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" magit-review-test-base)
+   (magit-review-test-commit "change" "a.txt" (magit-review-test-lines "one" "TWO" "three"))
+   (let* ((created (magit-review-test-cli-json "comment" "HEAD" "--file" "a.txt" "--lines" "2-3"
+                                               "--author" "Claude" "-m" "Why ✓?"))
+          (id (plist-get created :id)))
+     ;; Contiguous run from new line 2 to 3 includes the removed lines between.
+     (should (equal (plist-get created :anchor)
+                    '(:kind "line" :path "a.txt" :old_path "a.txt"
+                            :old (:start 3 :end 3) :new (:start 2 :end 3))))
+     (should (equal (plist-get (car (plist-get created :comments)) :author) "Claude"))
+     (magit-review-test-cli-ok "reply" (substring id 0 4) "-m" "ok" "--author" "Codex")
+     ;; Bodies starting with dashes are not parsed as Emacs options.
+     (magit-review-test-cli-ok "reply" id "-m" "--eval (kill-emacs 7) -L /")
+     (let ((shown (magit-review-test-cli-json "show" id)))
+       (should (equal (plist-get shown :context_kind) "diff"))
+       (should (cl-some (lambda (l) (plist-get l :anchored)) (plist-get shown :context)))
+       (should (equal (mapcar (lambda (c) (plist-get c :author)) (plist-get shown :comments))
+                      '("Claude" "Codex" "Tester"))))
+     (should (string-match-p "Why ✓" (magit-review-test-cli-ok "show" id)))
+     (should (string-match-p (regexp-quote id) (magit-review-test-cli-ok "diff" "HEAD")))
+     (magit-review-test-cli-ok "resolve" id "-m" "done")
+     (should (equal (magit-review-test-cli-json "threads") nil))
+     (should (= 1 (length (magit-review-test-cli-json "threads" "--all"))))
+     (magit-review-test-cli-ok "reopen" id)
+     (should (= 1 (length (magit-review-test-cli-json "threads" "HEAD"))))
+     (let ((listing (car (magit-review-test-cli-json "list"))))
+       (should (equal (plist-get listing :open) 1)))
+     ;; File and commit level threads; old-side lines.
+     (should (equal (plist-get (plist-get (magit-review-test-cli-json "comment" "HEAD" "--file" "a.txt"
+                                                                      "-m" "file") :anchor) :kind)
+                    "file"))
+     (should (equal (plist-get (plist-get (magit-review-test-cli-json "comment" "HEAD" "-m" "all")
+                                          :anchor) :kind)
+                    "commit"))
+     (should (equal (plist-get (plist-get (magit-review-test-cli-json "comment" "HEAD" "--file" "a.txt"
+                                                                      "--line" "5" "--old" "-m" "rm")
+                                          :anchor) :old)
+                    '(:start 5 :end 5))))))
+
+(ert-deftest magit-review-cli-errors ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" "x\n")
+   (should (= 2 (car (magit-review-test-cli "frobnicate"))))
+   (should (= 2 (car (magit-review-test-cli "comment" "HEAD" "--line" "1" "-m" "x"))))
+   (should (= 2 (car (magit-review-test-cli "comment" "HEAD"))))
+   (should (= 1 (car (magit-review-test-cli "reply" "deadbeef" "-m" "x"))))
+   (should (= 1 (car (magit-review-test-cli "comment" "HEAD" "--file" "a.txt" "--line" "9" "-m" "x"))))
+   (should (= 0 (car (magit-review-test-cli "help"))))))
+
+(ert-deftest magit-review-cli-concurrent-writers-do-not-clobber ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" "x\n")
+   (let* ((id (plist-get (magit-review-test-cli-json "comment" "HEAD" "-m" "start") :id))
+          (n 8)
+          (procs (cl-loop for i below n
+                          collect (start-process (format "mr-%d" i) nil magit-review-test-cli
+                                                 "reply" id "--author" (format "agent%d" i)
+                                                 "-m" (format "reply %d" i)))))
+     (while (cl-some #'process-live-p procs) (accept-process-output nil 0.05))
+     (should (cl-every (lambda (p) (= 0 (process-exit-status p))) procs))
+     (should (= (1+ n) (length (plist-get (car (magit-review-test-threads)) :comments))))
+     (should-not (directory-files (expand-file-name ".review" default-directory) nil "\\`\\.tmp-")))))
+
+(ert-deftest magit-review-cli-hook-carries-threads ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" magit-review-test-base)
+   (magit-review-test-commit "change" "a.txt" (magit-review-test-lines "one" "TWO"))
+   (magit-review-test-cli-ok "install-hook")
+   (should (magit-review-hook-installed-p default-directory))
+   (let ((id (plist-get (magit-review-test-cli-json "comment" "HEAD" "--file" "a.txt" "--line" "2"
+                                                    "-m" "two") :id)))
+     (let ((new (magit-review-test-amend "a.txt" (magit-review-test-lines "zero" "one" "TWO"))))
+       (let ((th (car (magit-review-test-threads new))))
+         (should (equal (plist-get th :id) id))
+         (should (equal (plist-get (plist-get th :anchor) :new) '(:start 3 :end 3))))))
+   ;; Installing twice keeps a single block; uninstall removes the file.
+   (magit-review-test-cli-ok "install-hook")
+   (let ((hook (magit-review--hook-file default-directory)))
+     (should (= 1 (with-temp-buffer (insert-file-contents hook)
+                                    (how-many (regexp-quote magit-review--hook-begin)))))
+     (magit-review-test-cli-ok "uninstall-hook")
+     (should-not (file-exists-p hook)))
+   ;; A foreign hook is never clobbered without --force.
+   (let ((hook (magit-review--hook-file default-directory)))
+     (magit-review-test-write hook "#!/bin/sh\necho mine\n")
+     (should (= 1 (car (magit-review-test-cli "install-hook"))))
+     (magit-review-test-cli-ok "install-hook" "--force")
+     (should (string-prefix-p "#!/bin/sh\necho mine\n"
+                              (with-temp-buffer (insert-file-contents hook) (buffer-string)))))))
+
+(ert-deftest magit-review-cli-reanchor-auto-and-explicit ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" magit-review-test-base)
+   (let ((old (magit-review-test-commit "change" "a.txt" (magit-review-test-lines "one" "TWO"))))
+     (magit-review-test-cli-ok "comment" "HEAD" "--file" "a.txt" "--line" "2" "-m" "two")
+     (let ((new (magit-review-test-amend "a.txt" (magit-review-test-lines "zero" "one" "TWO"))))
+       (let ((res (magit-review-test-cli-json "reanchor")))
+         (should (equal (plist-get (car res) :from) old))
+         (should (equal (plist-get (car res) :to) new)))
+       (should (equal (magit-review-test-cli-json "reanchor") nil))
+       ;; Explicit form, back to a new amend.
+       (let ((newer (magit-review-test-amend "a.txt" (magit-review-test-lines "one" "TWO"))))
+         (magit-review-test-cli-ok "reanchor" "--from" new "--to" newer)
+         (should (equal (plist-get (plist-get (car (magit-review-test-threads newer)) :anchor) :new)
+                        '(:start 2 :end 2))))))))
+
+(ert-deftest magit-review-review-findings-regressions ()
+  (magit-review-test-with-repo
+   (let ((root default-directory))
+     (magit-review-test-commit "base" "f.txt" magit-review-test-base)
+     ;; Latin-1 content: raw bytes are stored as U+FFFD instead of failing.
+     (let ((coding-system-for-write 'latin-1))
+       (magit-review-test-write "l.txt" "caf\351\n"))
+     (let ((c (magit-review-test-commit "latin" "f.txt" (concat magit-review-test-base "nine\n"))))
+       (magit-review-test-cli-ok "comment" c "--file" "l.txt" "--line" "1" "-m" "enc?")
+       (should (string-match-p "�" (car (plist-get (car (magit-review-test-threads c)) :snippet))))
+       ;; Empty results are JSON arrays.
+       (should (equal (string-trim (magit-review-test-cli-ok "--json" "reanchor")) "[]"))
+       (magit-review-test-cli-ok "resolve" (plist-get (car (magit-review-test-threads c)) :id))
+       (should (equal (string-trim (magit-review-test-cli-ok "--json" "threads")) "[]"))
+       ;; Line 0 is a usage problem, not a crash.
+       (should (= 1 (car (magit-review-test-cli "comment" c "--file" "f.txt" "--line" "0" "-m" "x"))))
+       ;; File threads and removed-line threads follow renames.
+       (magit-review-test-cli-ok "comment" c "--file" "f.txt" "-m" "file")
+       (magit-review-test-git "mv" "f.txt" "g.txt")
+       (let ((new (magit-review-test-amend)))
+         (magit-review-apply-rewrites root (list (cons c new)))
+         (let ((file-th (cl-find "file" (magit-review-test-threads new)
+                                 :key (lambda (th) (plist-get (plist-get th :anchor) :kind))
+                                 :test #'equal)))
+           (should (equal (plist-get (plist-get file-th :anchor) :path) "g.txt"))
+           (should-not (plist-get file-th :outdated))))))))
+
+(ert-deftest magit-review-squashed-range-becomes-commit ()
+  (magit-review-test-with-repo
+   (let* ((root default-directory)
+          (base (magit-review-test-commit "base" "a.txt" "a\n"))
+          (_a (magit-review-test-commit "A" "b.txt" "b\n"))
+          (b (magit-review-test-commit "B" "c.txt" "c\n"))
+          (range (magit-review-resolve-target root (concat base ".." b))))
+     (magit-review-add-thread root range (list :kind "commit") "range" "me")
+     (magit-review-test-git "reset" "-q" "--soft" base)
+     (let ((s (magit-review-test-commit "squashed")))
+       (magit-review-apply-rewrites root (list (cons b s)))
+       (should (equal (magit-review-list-keys root) (list s)))
+       (should (equal (plist-get (plist-get (magit-review-read root s) :target) :type) "commit"))))))
+
+(ert-deftest magit-review-dead-owner-lock-is-broken ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "init" "a.txt" "x\n")
+   (let* ((root default-directory)
+          (lock (expand-file-name ".lock" (magit-review-ensure-store root)))
+          (proc (start-process "dead" nil "true")))
+     (while (process-live-p proc) (accept-process-output nil 0.01))
+     (make-directory lock)
+     (write-region (format "%s %d abcd1234" (system-name) (process-id proc)) nil
+                   (expand-file-name "owner" lock))
+     (let ((magit-review-lock-timeout 0.5))
+       (should (eq 'ok (magit-review-with-lock root 'ok))))
+     (should-not (file-exists-p lock))
+     ;; A breaker that read a dead owner's token must not remove a lock
+     ;; that has since been released and taken by a live process.
+     (let ((dead (format "%s %d abcd1234" (system-name) (process-id proc))))
+       (make-directory lock)
+       (write-region (format "%s %d beef5678" (system-name) (emacs-pid)) nil
+                     (expand-file-name "owner" lock))
+       (magit-review--break-stale-lock lock dead)
+       (should (file-directory-p lock))
+       (should-not (file-exists-p (concat lock ".break")))
+       (delete-directory lock t))
+     ;; A live foreign lock is respected and never removed by us.
+     (make-directory lock)
+     (write-region (format "%s %d abcd1234" (system-name) (emacs-pid)) nil
+                   (expand-file-name "owner" lock))
+     (let ((magit-review-lock-timeout 0.2))
+       (should-error (magit-review-with-lock root t) :type 'magit-review-error))
+     (should (file-directory-p lock)))))
+
+(ert-deftest magit-review-parse-diff-binary-path-with-spaces ()
+  (let ((f (car (magit-review-parse-diff
+                 "diff --git bin file.dat bin file.dat\nindex 1..2 100644\nBinary files differ\n"))))
+    (should (equal (plist-get f :path) "bin file.dat"))
+    (should (equal (plist-get f :old-path) "bin file.dat"))
+    (should (plist-get f :binary))))
+
+(provide 'magit-review-core-test)
+;;; magit-review-core-test.el ends here
