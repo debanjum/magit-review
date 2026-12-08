@@ -196,6 +196,12 @@ Comments are written in a separate buffer: Markdown mode if it's
 available, otherwise text mode.  Press `C-c C-c` to submit and `C-c C-k`
 to cancel.
 
+Long comment lines are wrapped to fit the window, and re-wrapped when the
+window is resized.  Only prose is wrapped: fenced and indented code blocks
+and Markdown tables are shown verbatim.  List items wrap with a hanging
+indent and blockquotes keep their `>`.  Line breaks the author wrote are
+always kept; wrapping only splits lines that are too long.
+
 Log and status buffers show `●N` after each commit that has N open
 threads, and `✓` once all of its threads are resolved.
 
@@ -207,6 +213,9 @@ Customize them with `M-x customize-group RET magit-review`.
   `user.name`).
 - `magit-review-show-resolved`: how resolved threads show in diff
   buffers: `collapsed` (default), `t` or `nil`.
+- `magit-review-wrap-width`: `window` (default) fits comments to the
+  window, an integer N caps rows at N columns, and `nil` disables
+  wrapping.
 - `magit-review-indent`: columns to indent inline threads (default 2).
 - `magit-review-log-counts`: whether log and status buffers show badges
   (default `t`).

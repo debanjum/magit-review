@@ -88,6 +88,17 @@ delay.  Set to nil to disable live refresh."
   :group 'magit-review
   :type 'natnum)
 
+(defcustom magit-review-wrap-width 'window
+  "How to wrap long comment lines in inline threads.
+`window' wraps prose to fit the window.  An integer N wraps to at
+most N columns (including the thread's indentation), and never wider
+than the window.  nil disables wrapping.  Code blocks (fenced or
+indented) and Markdown tables are never wrapped."
+  :group 'magit-review
+  :type '(choice (const :tag "Fit the window" window)
+                 (natnum :tag "At most N columns")
+                 (const :tag "Don't wrap" nil)))
+
 (defcustom magit-review-edit-major-mode nil
   "Major mode for comment editing buffers.
 If nil, use `markdown-mode' when available, else `text-mode'."
@@ -172,6 +183,9 @@ A list of plists (:ids :beg :end :pos :type).")
 
 (defvar-local magit-review--hidden nil
   "Non-nil if threads are hidden in this buffer.")
+
+(defvar-local magit-review--rendered-width nil
+  "Body width used by the last render, to re-wrap on window resize.")
 
 (defvar-local magit-review--expanded nil
   "Alist of (THREAD-ID . EXPANDED) overriding the default visibility.")
@@ -279,6 +293,79 @@ plist (:path :old-path :section :lines)."
   "Return the first line of S truncated to WIDTH."
   (truncate-string-to-width (car (split-string (or s "") "\n")) width nil nil "…"))
 
+(defconst magit-review--list-item-re
+  "\\`[ \t]*\\(?:[-*+]\\|[0-9]+[.)]\\)[ \t]+"
+  "Regexp matching the indentation and marker of a Markdown list item.")
+
+(defun magit-review--table-row-p (line)
+  "Return non-nil if LINE looks like a Markdown table row."
+  (or (string-match-p "\\`[ \t]*|" line)
+      (string-match-p "\\`[ \t]*:?-+:?[ \t]*|" line)
+      (>= (cl-count ?| line) 2)))
+
+(defun magit-review--wrap-line (line width)
+  "Wrap prose LINE to WIDTH columns, returning a list of lines.
+Leading indentation is kept, list items get a hanging indent and
+blockquote markers are repeated.  Words longer than WIDTH, such as
+URLs, are never broken."
+  (if (<= (string-width line) width)
+      (list line)
+    (let* ((quote (and (string-match "\\`[ \t]*\\(?:>[ \t]?\\)+" line) (match-string 0 line)))
+           (item (and (not quote) (string-match magit-review--list-item-re line)
+                      (match-string 0 line)))
+           (prefix (or quote item (progn (string-match "\\`[ \t]*" line) (match-string 0 line))))
+           (cont (cond (quote quote)
+                       (item (make-string (string-width item) ?\s))
+                       (t prefix)))
+           (cont (if (> (string-width cont) (/ width 2)) "" cont))
+           (words (split-string (substring line (length prefix)) "[ \t]+" t))
+           (cur prefix) (has-word nil) out)
+      (dolist (w words)
+        (if (and has-word (> (+ (string-width cur) 1 (string-width w)) width))
+            (progn (push cur out)
+                   (setq cur (concat cont w)))
+          (setq cur (concat cur (if has-word " " "") w)))
+        (setq has-word t))
+      (nreverse (cons cur out)))))
+
+(defun magit-review--wrap-body (body width)
+  "Return the lines of comment BODY with prose wrapped to WIDTH columns.
+Fenced code blocks, indented code blocks and table rows are kept
+verbatim.  Explicit line breaks are always preserved."
+  (let ((fence nil) (prev-blank t) (prev-code nil) out)
+    (dolist (line (split-string (or body "") "\n"))
+      (let ((code nil))
+        (cond
+         (fence
+          (push line out)
+          (when (string-match-p (concat "\\`[ \t]*" (regexp-quote fence)) line)
+            (setq fence nil)))
+         ((string-match "\\`[ \t]*\\(```+\\|~~~+\\)" line)
+          (setq fence (match-string 1 line))
+          (push line out))
+         ((and (string-match-p "\\`\\(?:    \\|\t\\)" line)
+               (or prev-blank prev-code)
+               (not (string-match-p magit-review--list-item-re line)))
+          (setq code t)
+          (push line out))
+         ((or (null width) (magit-review--table-row-p line))
+          (push line out))
+         (t (setq out (append (reverse (magit-review--wrap-line line width)) out))))
+        (setq prev-code code
+              prev-blank (string-blank-p line))))
+    (nreverse out)))
+
+(defun magit-review--body-width ()
+  "Return the column width available for comment text, or nil."
+  (when magit-review-wrap-width
+    (let* ((win (get-buffer-window (current-buffer) t))
+           (avail (if win (1- (window-max-chars-per-line win)) 79))
+           (limit (if (integerp magit-review-wrap-width)
+                      (min magit-review-wrap-width avail)
+                    avail)))
+      ;; Rows are: indentation, "│ ", two spaces, then the text.
+      (max 20 (- limit magit-review-indent 4)))))
+
 (defun magit-review--thread-rows (thread &optional note)
   "Return display rows (strings) for THREAD, with placement NOTE."
   (let* ((ind (make-string magit-review-indent ?\s))
@@ -319,7 +406,8 @@ plist (:path :old-path :section :lines)."
                                                   (if (plist-get c :edited_at) " (edited)" ""))
                                           'face 'magit-review-timestamp))
                       (mapcar (lambda (l) (concat ind bar "  " l))
-                              (split-string (or (plist-get c :body) "") "\n"))))
+                              (magit-review--wrap-body (plist-get c :body)
+                                                       magit-review--rendered-width))))
        (list (concat ind (propertize "└─" 'face 'magit-review-border)))))))
 
 (defun magit-review--eol-string (rows)
@@ -395,6 +483,7 @@ plist (:path :old-path :section :lines)."
   "Render review threads into the current revision or diff buffer."
   (remove-overlays (point-min) (point-max) 'magit-review t)
   (setq magit-review--placements nil)
+  (setq magit-review--rendered-width (magit-review--body-width))
   (when (and magit-review--root magit-review--target)
     (setq magit-review--rendered-stamp (magit-review--store-stamp magit-review--root))
     (let* ((review (condition-case err
@@ -612,8 +701,17 @@ git failure cannot break Magit's own refresh."
 \\{magit-review-buffer-mode-map}"
   :lighter nil
   :keymap magit-review-buffer-mode-map
-  (unless magit-review-buffer-mode
+  (if magit-review-buffer-mode
+      (add-hook 'window-size-change-functions #'magit-review--on-resize nil t)
+    (remove-hook 'window-size-change-functions #'magit-review--on-resize t)
     (remove-overlays (point-min) (point-max) 'magit-review t)))
+
+(defun magit-review--on-resize (window)
+  "Re-wrap threads in WINDOW's buffer if the available width changed."
+  (with-current-buffer (window-buffer window)
+    (when (and magit-review-buffer-mode magit-review--target
+               (not (equal (magit-review--body-width) magit-review--rendered-width)))
+      (magit-review--render))))
 
 ;;;###autoload
 (define-minor-mode magit-review-mode

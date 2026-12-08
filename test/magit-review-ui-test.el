@@ -282,5 +282,60 @@
        (should (equal (mapcar #'car strings) '("modified   a.txt" "+TWO")))
        (should (string-match-p "on TWO" (cdr (nth 1 strings))))))))
 
+(ert-deftest magit-review-ui-wrap-body ()
+  (let* ((para (concat "This is a long unwrapped paragraph that an agent produced in one go, "
+                       "with a https://example.com/a/very/long/url/that/must/not/be/broken/at/all "
+                       "and more words after it."))
+         (body (string-join
+                (list para
+                      ""
+                      "- a list item that is also quite long and needs to wrap onto a second line"
+                      "> a quoted remark that is long enough to need wrapping as well, really"
+                      "```elisp"
+                      "(defun very-long-function-name (argument-one argument-two argument-three) nil)"
+                      "```"
+                      ""
+                      "    indented code block line that is definitely longer than forty columns"
+                      ""
+                      "| column one | column two | column three | column four | column five |"
+                      "|------------|------------|--------------|-------------|-------------|"
+                      "short line")
+                "\n"))
+         (lines (magit-review--wrap-body body 40)))
+    ;; Prose wraps to the width; a long URL stays whole on its own line.
+    (should (cl-every (lambda (l) (or (<= (string-width l) 40)
+                                      (string-match-p "https://\\|(defun\\|^    \\||" l)))
+                      lines))
+    (should (member "https://example.com/a/very/long/url/that/must/not/be/broken/at/all" lines))
+    ;; List items hang under their text; quotes repeat their marker.
+    (should (member "- a list item that is also quite long" lines))
+    (should (member "  and needs to wrap onto a second line" lines))
+    (should (= 2 (cl-count-if (lambda (l) (string-prefix-p "> " l)) lines)))
+    ;; Code, indented code and tables are untouched.
+    (dolist (verbatim '("(defun very-long-function-name (argument-one argument-two argument-three) nil)"
+                        "    indented code block line that is definitely longer than forty columns"
+                        "| column one | column two | column three | column four | column five |"
+                        "short line" ""))
+      (should (member verbatim lines)))
+    ;; No wrapping when width is nil.
+    (should (equal (magit-review--wrap-body body nil) (split-string body "\n")))
+    ;; Text inside a fence is never wrapped even if it looks like prose.
+    (should (equal (magit-review--wrap-body (concat "~~~\n" para "\n~~~") 40)
+                   (list "~~~" para "~~~")))))
+
+(ert-deftest magit-review-ui-renders-wrapped-comments ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))
+                           (concat (string-join (make-list 30 "word") " ")
+                                   "\n```\n" (make-string 70 ?x) "\n```"))
+   (let ((magit-review-wrap-width 50))
+     (with-current-buffer (magit-review-test--show "HEAD")
+       (let ((rows (split-string (cdr (car (last (magit-review-test--after-strings)))) "\n")))
+         (should (cl-every (lambda (r) (or (<= (string-width r) 51) (string-match-p "xxxx" r)))
+                           rows))
+         (should (> (cl-count-if (lambda (r) (string-match-p "word" r)) rows) 2))
+         (should (cl-some (lambda (r) (string-match-p (make-string 70 ?x) r)) rows)))))))
+
 (provide 'magit-review-ui-test)
 ;;; magit-review-ui-test.el ends here
