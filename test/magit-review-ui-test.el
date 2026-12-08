@@ -1,0 +1,286 @@
+;;; magit-review-ui-test.el --- Tests for the Magit front-end -*- lexical-binding: t; -*-
+
+;;; Commentary:
+
+;; Drives real Magit revision, diff and log buffers in batch mode.
+
+;;; Code:
+
+(require 'ert)
+(require 'cl-lib)
+(require 'magit-review-test-helpers)
+(require 'magit-review)
+
+(setq magit-review-poll-interval nil)
+
+(defmacro magit-review-test-with-magit (&rest body)
+  "Run BODY in a fresh repository with `magit-review-mode' on."
+  (declare (indent 0) (debug t))
+  `(magit-review-test-with-repo
+    (let ((magit-review-author nil)
+          (magit-review--heads (make-hash-table :test #'equal)))
+      (magit-review-mode 1)
+      (unwind-protect (progn ,@body)
+        (magit-review-mode -1)
+        (dolist (buf (buffer-list))
+          (when (with-current-buffer buf (derived-mode-p 'magit-mode))
+            (kill-buffer buf)))))))
+
+(defun magit-review-test--setup ()
+  "Create a base and a reviewed commit; return the reviewed commit id."
+  (magit-review-test-commit "base" "a.txt"
+                            (magit-review-test-lines "one" "two" "three" "four" "five" "six"))
+  (magit-review-test-commit "change" "a.txt"
+                            (magit-review-test-lines "one" "TWO" "three" "four" "five" "six" "seven")))
+
+(defun magit-review-test--show (rev)
+  "Show REV and return its revision buffer."
+  (magit-show-commit rev)
+  (magit-get-mode-buffer 'magit-revision-mode))
+
+(defun magit-review-test--goto (regexp)
+  "Move to the beginning of the line matching REGEXP."
+  (goto-char (point-min))
+  (re-search-forward regexp)
+  (goto-char (pos-bol)))
+
+(defun magit-review-test--after-strings ()
+  "Return the after-strings of review overlays, in buffer order."
+  (cl-loop for ov in (sort (overlays-in (point-min) (point-max))
+                           (lambda (a b) (< (overlay-start a) (overlay-start b))))
+           when (and (overlay-get ov 'magit-review) (overlay-get ov 'after-string))
+           collect (cons (buffer-substring-no-properties (overlay-start ov) (overlay-end ov))
+                         (substring-no-properties (overlay-get ov 'after-string)))))
+
+(defun magit-review-test--add (anchor body &optional rev)
+  "Add a thread on ANCHOR with BODY to REV (default HEAD)."
+  (let ((target (magit-review-commit-target default-directory (or rev "HEAD"))))
+    (magit-review-add-thread default-directory target anchor body "Claude")))
+
+(ert-deftest magit-review-ui-renders-without-touching-text ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))
+                           "on TWO")
+   (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old (:start 2 :end 2) :new nil)
+                           "on removed two")
+   (magit-review-test--add '(:kind "file" :path "a.txt" :old_path "a.txt") "on file")
+   (magit-review-test--add '(:kind "commit") "on commit")
+   (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 1 :end 1))
+                           "outside hunk? no, context")
+   (with-current-buffer (magit-review-test--show "HEAD")
+     (should magit-review-buffer-mode)
+     (should (equal (plist-get magit-review--target :type) "commit"))
+     (let ((text (buffer-string))
+           (strings (magit-review-test--after-strings)))
+       ;; Threads sit below their lines; file threads below the heading.
+       (should (equal (mapcar #'car strings)
+                      '("modified   a.txt" " one" "-two" "+TWO")))
+       (should (string-match-p "on file" (cdr (nth 0 strings))))
+       (should (string-match-p "on removed two" (cdr (nth 2 strings))))
+       (should (string-match-p "on TWO" (cdr (nth 3 strings))))
+       (should (cl-some (lambda (ov) (and (overlay-get ov 'magit-review)
+                                          (string-match-p "on commit"
+                                                          (or (overlay-get ov 'before-string) ""))))
+                        (overlays-in (point-min) (point-max))))
+       ;; Re-rendering and refreshing never change the buffer text.
+       (magit-review--render)
+       (should (equal text (buffer-string)))
+       (magit-refresh-buffer)
+       (should (equal text (buffer-string)))
+       (should (= 4 (length (magit-review-test--after-strings))))
+       ;; Thread lookup at point.
+       (magit-review-test--goto "^\\+TWO")
+       (should (equal (length (magit-review--ids-at-point)) 1))
+       ;; Navigation visits threads in order.
+       (goto-char (point-min))
+       (magit-review-next-thread)
+       (magit-review-next-thread)
+       (should (looking-at " one"))
+       (magit-review-next-thread)
+       (should (looking-at "-two"))
+       (magit-review-previous-thread)
+       (should (looking-at " one"))
+       ;; Hiding replaces threads with counts.
+       (magit-review-toggle-display)
+       (should (cl-every (lambda (s) (string-match-p "\\`  \\[1 thread\\]\\'" (cdr s)))
+                         (magit-review-test--after-strings)))
+       (magit-review-toggle-display)
+       (should (string-match-p "on TWO" (cdr (car (last (magit-review-test--after-strings))))))))))
+
+(ert-deftest magit-review-ui-anchors-at-point ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (with-current-buffer (magit-review-test--show "HEAD")
+     (cl-flet ((anchor-at (re) (magit-review-test--goto re) (car (magit-review--anchor-at-point))))
+       (should (equal (anchor-at "^\\+TWO")
+                      '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))))
+       (should (equal (anchor-at "^-two")
+                      '(:kind "line" :path "a.txt" :old_path "a.txt" :old (:start 2 :end 2) :new nil)))
+       (should (equal (anchor-at "^ three")
+                      '(:kind "line" :path "a.txt" :old_path "a.txt"
+                              :old (:start 3 :end 3) :new (:start 3 :end 3))))
+       (should (equal (plist-get (anchor-at "^modified") :kind) "file"))
+       (should (equal (plist-get (anchor-at "^Author") :kind) "commit"))
+       ;; On a hunk heading: the whole hunk.
+       (should (equal (anchor-at "^@@")
+                      '(:kind "line" :path "a.txt" :old_path "a.txt"
+                              :old (:start 1 :end 6) :new (:start 1 :end 7))))
+       ;; A region from -two through +TWO covers both sides.
+       (magit-review-test--goto "^-two")
+       (set-mark (point))
+       (forward-line 2)
+       (activate-mark)
+       (transient-mark-mode 1)
+       (should (equal (car (magit-review--anchor-at-point))
+                      '(:kind "line" :path "a.txt" :old_path "a.txt"
+                              :old (:start 2 :end 2) :new (:start 2 :end 2))))
+       (deactivate-mark)))))
+
+(ert-deftest magit-review-ui-compose-and-act ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (with-current-buffer (magit-review-test--show "HEAD")
+     (magit-review-test--goto "^\\+seven")
+     (let ((compose (magit-review-comment)))
+       (with-current-buffer compose
+         (should magit-review-edit-mode)
+         (insert "Please explain seven.")
+         (magit-review-edit-finish)))
+     (let ((th (car (magit-review-test-threads))))
+       (should (equal (plist-get (plist-get th :anchor) :new) '(:start 7 :end 7)))
+       (should (equal (plist-get (car (plist-get th :comments)) :author) "Tester"))
+       (should (equal (plist-get th :snippet) '("+seven"))))
+     (should (string-match-p "Please explain seven" (cdr (car (magit-review-test--after-strings)))))
+     ;; Reply from the commented line.
+     (magit-review-test--goto "^\\+seven")
+     (with-current-buffer (magit-review-reply)
+       (insert "Because.")
+       (magit-review-edit-finish))
+     (should (= 2 (length (plist-get (car (magit-review-test-threads)) :comments))))
+     ;; Resolve collapses the thread to one line.
+     (magit-review-test--goto "^\\+seven")
+     (magit-review-toggle-resolved)
+     (should (equal (plist-get (car (magit-review-test-threads)) :status) "resolved"))
+     (let ((s (cdr (car (magit-review-test--after-strings)))))
+       (should (string-match-p "✓ resolved" s))
+       (should-not (string-match-p "Because" s)))
+     (magit-review-test--goto "^\\+seven")
+     (magit-review-toggle-thread)
+     (should (string-match-p "Because" (cdr (car (magit-review-test--after-strings)))))
+     ;; Delete it.
+     (magit-review-test--goto "^\\+seven")
+     (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "Whole thread"))
+               ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+       (magit-review-delete))
+     (should-not (magit-review-test-threads))
+     (should-not (magit-review-test--after-strings)))))
+
+(ert-deftest magit-review-ui-range-diff-buffer ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (magit-review-test-commit "more" "b.txt" "bee\n")
+   (magit-diff-range "HEAD~2..HEAD")
+   (with-current-buffer (magit-get-mode-buffer 'magit-diff-mode)
+     (should (equal (plist-get magit-review--target :type) "range"))
+     (magit-review-test--goto "^\\+bee")
+     (with-current-buffer (magit-review-comment)
+       (insert "range note")
+       (magit-review-edit-finish))
+     (should (string-match-p "range note" (cdr (car (magit-review-test--after-strings)))))
+     (should (= 1 (length (magit-review-test-threads (magit-review-target-key magit-review--target))))))
+   ;; Unstaged changes are not reviewable, and stay untouched.
+   (magit-review-test-write "a.txt" "changed\n")
+   (magit-diff-unstaged)
+   (with-current-buffer (magit-get-mode-buffer 'magit-diff-mode)
+     (should-not magit-review--target)
+     (should-not (magit-review-test--after-strings)))))
+
+(ert-deftest magit-review-ui-hunk-commands-still-work ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))
+                           "on TWO")
+   (with-current-buffer (magit-review-test--show "HEAD")
+     (magit-review-test--goto "^\\+TWO")
+     (should (magit-review-test--after-strings))
+     ;; Reverse the hunk from the revision buffer into the worktree.
+     (let ((magit-no-confirm '(reverse)))
+       (magit-reverse))
+     (should (equal (with-temp-buffer (insert-file-contents "a.txt") (buffer-string))
+                    (magit-review-test-lines "one" "two" "three" "four" "five" "six"))))))
+
+(ert-deftest magit-review-ui-log-counts-and-auto-reanchor ()
+  (magit-review-test-with-magit
+   (let ((old (magit-review-test--setup)))
+     (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))
+                             "on TWO")
+     (magit-log-setup-buffer (list "main") nil nil)
+     (with-current-buffer (magit-get-mode-buffer 'magit-log-mode)
+       (let ((strings (magit-review-test--after-strings)))
+         (should (= 1 (length strings)))
+         (should (string-prefix-p (car (car strings)) old))
+         (should (equal (cdr (car strings)) " ●1"))))
+     ;; Amend without a hook: the next refresh carries the thread forward.
+     (let ((new (magit-review-test-amend "a.txt" (magit-review-test-lines
+                                                  "zero" "one" "TWO" "three" "four" "five"
+                                                  "six" "seven"))))
+       (with-current-buffer (magit-review-test--show new)
+         (let ((strings (magit-review-test--after-strings)))
+           (should (equal (car (car strings)) "+TWO"))
+           (should (string-match-p "on TWO" (cdr (car strings))))))
+       (should (equal (magit-review-list-keys default-directory) (list new)))))))
+
+(ert-deftest magit-review-ui-edit-list-and-reverse ()
+  (magit-review-test-with-magit
+   (let ((commit (magit-review-test--setup)))
+     (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))
+                             "on TWO")
+     ;; Edit the comment through the compose buffer.
+     (with-current-buffer (magit-review-test--show "HEAD")
+       (magit-review-test--goto "^\\+TWO")
+       (with-current-buffer (magit-review-edit)
+         (should (equal (buffer-string) "on TWO"))
+         (erase-buffer)
+         (insert "on TWO, edited")
+         (magit-review-edit-finish))
+       (let ((c (car (plist-get (car (magit-review-test-threads)) :comments))))
+         (should (equal (plist-get c :body) "on TWO, edited"))
+         (should (plist-get c :edited_at))))
+     ;; The thread list shows it and visits it.
+     (magit-review-list)
+     (with-current-buffer (format "*magit-review: %s*"
+                                  (file-name-nondirectory (directory-file-name default-directory)))
+       (should (= 1 (length tabulated-list-entries)))
+       (goto-char (point-min))
+       (should (equal (car (tabulated-list-get-id)) commit))
+       (magit-review-list-visit))
+     (with-current-buffer (window-buffer (selected-window))
+       (should (derived-mode-p 'magit-revision-mode))
+       (should (looking-at "\\+TWO")))
+     ;; A reversed diff swaps sides: the added line shows as removed.
+     (magit-diff-range "HEAD~1..HEAD" '("-R"))
+     (with-current-buffer (magit-get-mode-buffer 'magit-diff-mode)
+       (should (equal (plist-get magit-review--target :tip) commit))
+       (should (equal (car (car (magit-review-test--after-strings))) "-TWO"))
+       (magit-review-test--goto "^\\+two")
+       (should (equal (car (magit-review--anchor-at-point))
+                      '(:kind "line" :path "a.txt" :old_path "a.txt"
+                              :old (:start 2 :end 2) :new nil)))))))
+
+(ert-deftest magit-review-ui-with-diffstat ()
+  "Magit's default revision args include --stat, which adds file sections."
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 2 :end 2))
+                           "on TWO")
+   (magit-review-test--add '(:kind "file" :path "a.txt" :old_path "a.txt") "on file")
+   (magit-show-commit "HEAD" '("--stat" "--no-ext-diff"))
+   (with-current-buffer (magit-get-mode-buffer 'magit-revision-mode)
+     (should (save-excursion (goto-char (point-min)) (re-search-forward "^a.txt +|" nil t)))
+     (let ((strings (magit-review-test--after-strings)))
+       (should (equal (mapcar #'car strings) '("modified   a.txt" "+TWO")))
+       (should (string-match-p "on TWO" (cdr (nth 1 strings))))))))
+
+(provide 'magit-review-ui-test)
+;;; magit-review-ui-test.el ends here
