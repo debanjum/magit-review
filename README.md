@@ -85,8 +85,16 @@ diff (`d r` with `A..B`), then press `;` for the review menu.
 | `}` / `{` | Next / previous thread |
 | `; l` | List the repository's open threads (`r` keeps those awaiting your reply) |
 
-Log and status buffers show `●N` after each commit with N open threads,
-and `✓` once all of its threads are resolved.
+Log and status buffers badge every reviewed commit, so you can scan a
+stack of commits for what still needs you:
+
+| Badge | Meaning |
+|-------|---------|
+| `●N` | N open threads are waiting on **you**: someone else wrote last |
+| `○M` | M open threads are waiting on an agent or colleague: you wrote last |
+| `✓` | Every thread is resolved |
+
+![A Magit log with review badges next to commits: ●1 for threads awaiting your reply, ○1 for threads waiting on others, ✓ once every thread is resolved](docs/images/emacs-log-badges.png)
 
 Comments are Markdown, written in their own buffer (`C-c C-c` posts).
 When an agent writes, visible review buffers update within a second.

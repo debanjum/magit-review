@@ -220,7 +220,19 @@
        (let ((strings (magit-review-test--after-strings)))
          (should (= 1 (length strings)))
          (should (string-prefix-p (car (car strings)) old))
-         (should (equal (cdr (car strings)) " ●1"))))
+         (should (equal (cdr (car strings)) " ●1"))
+         ;; A thread where you (Tester) wrote last is waiting on others.
+         (magit-review-add-thread default-directory (magit-review-commit-target default-directory old)
+                                  (list :kind "commit") "my question" "Tester")
+         (magit-review--render-log)
+         (let ((s (cl-some (lambda (ov) (overlay-get ov 'after-string))
+                           (overlays-in (point-min) (point-max)))))
+           (should (equal (substring-no-properties s) " ●1 ○1"))
+           (should (eq (get-text-property 1 'face s) 'magit-review-count))
+           (should (eq (get-text-property 4 'face s) 'magit-review-count-waiting)))
+         (should (string-match-p "1 open awaiting your reply, 1 open waiting on others, 0 resolved"
+                                 (cl-some (lambda (ov) (overlay-get ov 'help-echo))
+                                          (overlays-in (point-min) (point-max)))))))
      ;; Amend without a hook: the next refresh carries the thread forward.
      (let ((new (magit-review-test-amend "a.txt" (magit-review-test-lines
                                                   "zero" "one" "TWO" "three" "four" "five"
@@ -352,6 +364,17 @@
        (should (equal (mapcar (lambda (e) (cadr (car e))) tabulated-list-entries) (list mine)))
        (magit-review-list-toggle-awaiting)
        (should (= 2 (length tabulated-list-entries)))))))
+
+(ert-deftest magit-review-ui-badges ()
+  (should (equal (magit-review--badge '(2 0 0)) "●2"))
+  (should (equal (magit-review--badge '(0 3 1)) "○3"))
+  (should (equal (magit-review--badge '(2 3 1)) "●2 ○3"))
+  (should (equal (magit-review--badge '(0 0 4)) "✓"))
+  (should (equal (magit-review--badge '(0 0 0)) ""))
+  (let ((threads (list (list :status "open" :comments '((:author "Claude"))) ; awaiting
+                       (list :status "open" :comments '((:author "Claude") (:author "tester"))) ; waiting
+                       (list :status "resolved" :comments '((:author "Claude"))))))
+    (should (equal (magit-review--thread-counts threads "Tester") '(1 1 1)))))
 
 (provide 'magit-review-ui-test)
 ;;; magit-review-ui-test.el ends here

@@ -156,7 +156,11 @@ If nil, use `markdown-mode' when available, else `text-mode'."
   :group 'magit-review)
 
 (defface magit-review-count '((t :inherit (warning bold)))
-  "Face for open thread counts in log buffers."
+  "Face for counts of open threads awaiting your reply."
+  :group 'magit-review)
+
+(defface magit-review-count-waiting '((t :inherit shadow))
+  "Face for counts of open threads where you wrote last."
   :group 'magit-review)
 
 (when (fboundp 'define-fringe-bitmap)
@@ -556,30 +560,63 @@ verbatim.  Explicit line breaks are always preserved."
 ;;;; Log counts
 
 (defvar magit-review--count-cache (make-hash-table :test #'equal)
-  "Cache of (FILE . (MTIME OPEN TOTAL)).")
+  "Cache of FILE -> ((MTIME ME) . COUNTS).")
+
+(defun magit-review--thread-counts (threads me)
+  "Return (AWAITING WAITING RESOLVED) counts of THREADS for author ME.
+AWAITING are open threads whose latest comment is not by ME (the
+`--needs-reply' rule), WAITING are open threads where ME wrote last."
+  (let ((open (cl-remove-if-not #'magit-review-open-p threads)))
+    (list (cl-count-if (lambda (th) (magit-review-awaiting-reply-p th me)) open)
+          (cl-count-if-not (lambda (th) (magit-review-awaiting-reply-p th me)) open)
+          (- (length threads) (length open)))))
+
+(defun magit-review--badge (counts)
+  "Return the badge string for COUNTS (AWAITING WAITING RESOLVED).
+`●N' marks threads awaiting your reply, `○M' threads waiting on
+others, and `✓' a review whose threads are all resolved."
+  (pcase-let ((`(,awaiting ,waiting ,resolved) counts))
+    (cond
+     ((> (+ awaiting waiting) 0)
+      (string-join
+       (delq nil (list (and (> awaiting 0)
+                            (propertize (format "●%d" awaiting) 'face 'magit-review-count))
+                       (and (> waiting 0)
+                            (propertize (format "○%d" waiting) 'face 'magit-review-count-waiting))))
+       " "))
+     ((> resolved 0) (propertize "✓" 'face 'magit-review-resolved))
+     (t ""))))
+
+(defun magit-review--badge-help (counts)
+  "Return a description of COUNTS for `help-echo'."
+  (pcase-let ((`(,awaiting ,waiting ,resolved) counts))
+    (format "Review: %d open awaiting your reply, %d open waiting on others, %d resolved"
+            awaiting waiting resolved)))
 
 (defun magit-review--counts (root)
-  "Return a hash table of ROOT's reviews by abbreviated commit prefix.
-Values are (KEY OPEN TOTAL)."
-  (let ((table (make-hash-table :test #'equal)))
+  "Return a hash table of ROOT's reviews by 7-char commit prefix.
+Values are entries (KEY . COUNTS).  COUNTS is
+\(AWAITING WAITING RESOLVED), see `magit-review--thread-counts'."
+  (let ((table (make-hash-table :test #'equal))
+        (me (magit-review--me)))
     (dolist (key (magit-review-list-keys root))
       (unless (string-search ".." key)
         (let* ((file (magit-review--key-file root key))
                (mtime (file-attribute-modification-time (file-attributes file)))
                (cached (gethash file magit-review--count-cache))
-               (counts (if (and cached (equal (car cached) mtime))
+               (counts (if (and cached (equal (car cached) (list mtime me)))
                            (cdr cached)
-                         (let* ((threads (plist-get (ignore-errors (magit-review-read root key))
-                                                    :threads))
-                                (c (list (cl-count-if #'magit-review-open-p threads)
-                                         (length threads))))
-                           (puthash file (cons mtime c) magit-review--count-cache)
+                         (let ((c (magit-review--thread-counts
+                                   (plist-get (ignore-errors (magit-review-read root key))
+                                              :threads)
+                                   me)))
+                           (puthash file (cons (list mtime me) c) magit-review--count-cache)
                            c))))
           (push (cons key counts) (gethash (substring key 0 7) table)))))
     table))
 
 (defun magit-review--render-log ()
-  "Show open thread counts on commit lines of the current buffer."
+  "Show review badges on commit lines of the current buffer."
   (remove-overlays (point-min) (point-max) 'magit-review t)
   (when (and magit-review-log-counts magit-review--root
              (file-directory-p (magit-review-store-dir magit-review--root)))
@@ -592,20 +629,16 @@ Values are (KEY OPEN TOTAL)."
              (let* ((value (oref s value))
                     (entry (and (stringp value) (>= (length value) 7)
                                 (cl-find-if (lambda (e) (string-prefix-p value (car e)))
-                                            (gethash (substring value 0 7) table)))))
-               (when entry
-                 (pcase-let ((`(,_ ,open ,total) entry))
-                   (save-excursion
-                     (goto-char (oref s start))
-                     (when (search-forward value (pos-eol) t)
-                       (magit-review--overlay
-                        (match-beginning 0) (point)
-                        'help-echo (format "%d open, %d resolved review threads"
-                                           open (- total open))
-                        'after-string
-                        (if (> open 0)
-                            (propertize (format " ●%d" open) 'face 'magit-review-count)
-                          (propertize " ✓" 'face 'magit-review-resolved)))))))))))))))
+                                            (gethash (substring value 0 7) table))))
+                    (badge (and entry (magit-review--badge (cdr entry)))))
+               (when (and badge (not (string-empty-p badge)))
+                 (save-excursion
+                   (goto-char (oref s start))
+                   (when (search-forward value (pos-eol) t)
+                     (magit-review--overlay
+                      (match-beginning 0) (point)
+                      'help-echo (magit-review--badge-help (cdr entry))
+                      'after-string (concat " " badge)))))))))))))
 
 ;;;; Refresh integration
 

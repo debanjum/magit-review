@@ -202,8 +202,18 @@ and Markdown tables are shown verbatim.  List items wrap with a hanging
 indent and blockquotes keep their `>`.  Line breaks the author wrote are
 always kept; wrapping only splits lines that are too long.
 
-Log and status buffers show `●N` after each commit that has N open
-threads, and `✓` once all of its threads are resolved.
+Log and status buffers show a badge after each reviewed commit's hash.
+It uses the same rule as `magit-review threads --needs-reply`:
+
+- `●N` (highlighted): N open threads await your reply, because someone
+  else wrote the latest comment.
+- `○M` (muted): M open threads where you wrote last, waiting on an agent
+  or a colleague.
+- `●N ○M`: the commit has both kinds.
+- `✓`: every thread is resolved.
+
+Hover over a badge to see the counts spelled out.  "You" is
+`magit-review-author`, or git's `user.name` if that isn't set.
 
 ### Options
 
