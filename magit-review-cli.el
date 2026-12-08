@@ -43,8 +43,11 @@ THREAD / COMMENT ids may be abbreviated to a unique prefix (min 4).
 
 Reading:
   list                         Reviews with open/resolved/outdated counts
-  threads [TARGET] [--status open|resolved|all] [--all]
-                               Threads (default: open ones in all reviews)
+  threads [TARGET] [--status open|resolved|all] [--all] [--needs-reply]
+                               Threads (default: open ones in all reviews).
+                               --needs-reply keeps only threads whose
+                               latest comment is by someone else than you
+                               (--author, $MAGIT_REVIEW_AUTHOR, user.name)
   show THREAD [--context N] [--max-lines N]
                                Thread with what it refers to: the diff
                                around a line; the file's changes for a
@@ -166,7 +169,7 @@ Global options:
     ("--body-file" . body-file) ("--stdin" . nil) ("--file" . file)
     ("--line" . line) ("--lines" . lines) ("--old" . nil)
     ("--status" . status) ("--all" . nil) ("--context" . context)
-    ("--max-lines" . max-lines)
+    ("--max-lines" . max-lines) ("--needs-reply" . nil)
     ("--from" . from) ("--to" . to) ("--force" . nil)
     ("-h" . nil) ("--help" . nil))
   "Known options; the cdr names the value of options taking an argument.")
@@ -282,9 +285,12 @@ OPTIONS select the status and author."
                        (t "open")))
          (key (and (car positional)
                    (magit-review-target-key (magit-review-resolve-target root (car positional)))))
+         (me (and (magit-review-cli--opt options "--needs-reply")
+                  (magit-review-cli--author root options)))
          (entries (cl-remove-if-not
                    (lambda (e)
                      (and (or (null key) (equal key (car e)))
+                          (or (null me) (magit-review-awaiting-reply-p (nth 2 e) me))
                           (pcase status
                             ("all" t)
                             ("open" (magit-review-open-p (nth 2 e)))
@@ -294,11 +300,13 @@ OPTIONS select the status and author."
     (if magit-review-cli--json
         (magit-review-cli--print-json-array
          (mapcar (lambda (e) (append (list :review (car e)
-                                           :target (plist-get (nth 1 e) :target))
+                                           :target (plist-get (nth 1 e) :target)
+                                           :last_author (magit-review-last-author (nth 2 e)))
                                      (nth 2 e)))
                  entries))
       (if (null entries)
-          (magit-review-cli--print "No %sthreads." (if (equal status "all") "" (concat status " ")))
+          (magit-review-cli--print "No %sthreads%s." (if (equal status "all") "" (concat status " "))
+                                   (if me (format " awaiting a reply from %s" me) ""))
         (dolist (e entries)
           (magit-review-cli--print-thread-summary (car e) (nth 2 e)))))))
 

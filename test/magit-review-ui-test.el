@@ -337,5 +337,21 @@
          (should (> (cl-count-if (lambda (r) (string-match-p "word" r)) rows) 2))
          (should (cl-some (lambda (r) (string-match-p (make-string 70 ?x) r)) rows)))))))
 
+(ert-deftest magit-review-ui-list-awaiting-reply ()
+  (magit-review-test-with-magit
+   (magit-review-test--setup)
+   ;; `magit-review-test--add' writes as Claude; you are Tester.
+   (let ((mine (plist-get (magit-review-test--add '(:kind "commit") "agent asks") :id))
+         (answered (plist-get (magit-review-test--add '(:kind "commit") "agent again") :id)))
+     (magit-review-add-reply default-directory answered "answered" "Tester")
+     (magit-review-list)
+     (with-current-buffer (format "*magit-review: %s*"
+                                  (file-name-nondirectory (directory-file-name default-directory)))
+       (should (= 2 (length tabulated-list-entries)))
+       (magit-review-list-toggle-awaiting)
+       (should (equal (mapcar (lambda (e) (cadr (car e))) tabulated-list-entries) (list mine)))
+       (magit-review-list-toggle-awaiting)
+       (should (= 2 (length tabulated-list-entries)))))))
+
 (provide 'magit-review-ui-test)
 ;;; magit-review-ui-test.el ends here

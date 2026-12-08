@@ -1124,12 +1124,14 @@ With prefix argument FORCE, append to an existing foreign hook."
 
 (defvar-local magit-review-list--root nil)
 (defvar-local magit-review-list--all nil)
+(defvar-local magit-review-list--awaiting nil)
 
 (defvar-keymap magit-review-list-mode-map
   :doc "Keymap for `magit-review-list-mode'."
   :parent tabulated-list-mode-map
   "RET" #'magit-review-list-visit
   "a" #'magit-review-list-toggle-all
+  "r" #'magit-review-list-toggle-awaiting
   "x" #'magit-review-list-toggle-resolved)
 
 (define-derived-mode magit-review-list-mode tabulated-list-mode "Review Threads"
@@ -1144,7 +1146,9 @@ With prefix argument FORCE, append to an existing foreign hook."
   "Recompute the thread list."
   (setq tabulated-list-entries
         (cl-loop for (key _review th) in (magit-review-all-threads magit-review-list--root)
-                 when (or magit-review-list--all (magit-review-open-p th))
+                 when (and (or magit-review-list--all (magit-review-open-p th))
+                           (or (not magit-review-list--awaiting)
+                               (magit-review-awaiting-reply-p th (magit-review--me))))
                  collect
                  (let* ((cs (plist-get th :comments))
                         (last (car (last cs))))
@@ -1178,6 +1182,15 @@ With prefix argument FORCE, append to an existing foreign hook."
       (magit-review-list--refresh)
       (tabulated-list-print)
       (pop-to-buffer (current-buffer)))))
+
+(defun magit-review-list-toggle-awaiting ()
+  "Toggle showing only threads whose latest comment is not yours."
+  (interactive)
+  (setq magit-review-list--awaiting (not magit-review-list--awaiting))
+  (setq mode-name (if magit-review-list--awaiting "Review Threads[awaiting me]" "Review Threads"))
+  (revert-buffer)
+  (message (if magit-review-list--awaiting "Showing threads awaiting your reply"
+             "Showing all open threads")))
 
 (defun magit-review-list-toggle-all ()
   "Toggle showing resolved threads."

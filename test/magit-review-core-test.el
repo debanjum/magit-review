@@ -496,5 +496,45 @@
             (commits (plist-get (plist-get (magit-review-test-cli-json "show" rid) :commit) :commits)))
        (should (equal (mapcar (lambda (x) (plist-get x :subject)) commits) '("Edit a" "Second")))))))
 
+(ert-deftest magit-review-cli-threads-needs-reply ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" "a\n")
+   (let* ((c (magit-review-test-commit "change" "a.txt" "A\n"))
+          (asked (plist-get (magit-review-test-cli-json "comment" c "--author" "Kali"
+                                                        "-m" "why?") :id))
+          (answered (plist-get (magit-review-test-cli-json "comment" c "--author" "Kali"
+                                                           "-m" "and this?") :id))
+          (own (plist-get (magit-review-test-cli-json "comment" c "--author" "Agent"
+                                                      "-m" "note to self") :id))
+          (resolved (plist-get (magit-review-test-cli-json "comment" c "--author" "Kali"
+                                                           "-m" "old") :id)))
+     (magit-review-test-cli-ok "reply" answered "--author" "agent" "-m" "done")
+     (magit-review-test-cli-ok "resolve" resolved "--author" "Kali")
+     (cl-flet ((ids (&rest args)
+                 (sort (mapcar (lambda (th) (plist-get th :id))
+                               (apply #'magit-review-test-cli-json "threads" args))
+                       #'string<)))
+       ;; Agent still owes a reply only on the first thread (names
+       ;; compare case-insensitively); resolved threads are excluded.
+       (should (equal (ids "--needs-reply" "--author" "Agent") (list asked)))
+       ;; The environment identifies the agent too.
+       (let ((process-environment (cons "MAGIT_REVIEW_AUTHOR=Agent" process-environment)))
+         (should (equal (ids "--needs-reply") (list asked))))
+       ;; From Kali's side: the answered thread and Agent's own note.
+       (should (equal (ids "--needs-reply" "--author" "Kali")
+                      (sort (list answered own) #'string<)))
+       ;; Replying takes a thread off the list; a new reply brings it back.
+       (magit-review-test-cli-ok "reply" asked "--author" "Agent" "-m" "because")
+       (should (equal (ids "--needs-reply" "--author" "Agent") nil))
+       (magit-review-test-cli-ok "reply" asked "--author" "Kali" "-m" "hmm?")
+       (should (equal (ids "--needs-reply" "--author" "Agent") (list asked)))
+       (should (equal (plist-get (car (magit-review-test-cli-json "threads" "--needs-reply"
+                                                                  "--author" "Agent"))
+                                 :last_author)
+                      "Kali"))
+       (should (string-match-p "No resolved threads awaiting a reply from Kali"
+                               (magit-review-test-cli-ok "threads" c "--needs-reply"
+                                                         "--author" "Kali" "--status" "resolved")))))))
+
 (provide 'magit-review-core-test)
 ;;; magit-review-core-test.el ends here

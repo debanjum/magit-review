@@ -183,7 +183,7 @@ line it is anchored to.
 | `; TAB` | `magit-review-toggle-thread` | Expand or collapse a thread (resolved threads start collapsed) |
 | `; t` | `magit-review-toggle-display` | Hide or show all threads (hidden threads show as `[N threads]`) |
 | `}` / `{` | `magit-review-next-thread` / `-previous-thread` | Jump between commented lines |
-| `; l` | `magit-review-list` | List open threads in the repo (`RET` visits, `x` resolves, `a` shows resolved too) |
+| `; l` | `magit-review-list` | List open threads in the repo (`RET` visits, `x` resolves, `a` shows resolved too, `r` shows only threads awaiting your reply) |
 | `; R` | `magit-review-reanchor` | Carry threads of rewritten commits forward now (`C-u` asks for the old and new commit) |
 | `; H` | `magit-review-install-hook` | Install the post-rewrite hook |
 
@@ -242,7 +242,7 @@ Run `magit-review help` for the built-in summary.
 magit-review [-C DIR] [--json] COMMAND [ARGS]
 
 list                         reviews with open/resolved/outdated counts
-threads [TARGET] [--status open|resolved|all] [--all]
+threads [TARGET] [--status open|resolved|all] [--all] [--needs-reply]
 show THREAD [--context N] [--max-lines N]
                              thread plus what it is about (see below)
 diff [TARGET]                numbered diff with threads inline
@@ -263,6 +263,14 @@ BODY: -m TEXT | --body-file FILE | --stdin
 - Line numbers refer to the new side (the tip) by default.  Use `--old`
   for removed lines.  `magit-review diff` prints both columns, so agents
   don't have to count lines.
+- `threads --needs-reply` keeps only threads whose latest comment is by
+  someone other than you.  "You" is taken from `--author`, then
+  `$MAGIT_REVIEW_AUTHOR`, then `git config user.name`, and names compare
+  case-insensitively.  After a few review rounds this skips everything
+  you've already answered: a thread drops off once you reply and comes
+  back when someone else does.  It combines with `TARGET` and
+  `--status` (open by default).  In `--json` output each thread also
+  carries `last_author`.
 - `show` is self-contained, so agents don't need a separate `git show`.
   What it adds depends on what the thread is anchored to:
   - **A line or region:** the surrounding diff, with anchored lines marked

@@ -83,7 +83,7 @@ diff (`d r` with `A..B`), then press `;` for the review menu.
 | `; r` | Reply to the thread at point |
 | `; x` | Resolve or reopen it |
 | `}` / `{` | Next / previous thread |
-| `; l` | List the repository's open threads |
+| `; l` | List the repository's open threads (`r` keeps those awaiting your reply) |
 
 Log and status buffers show `●N` after each commit with N open threads,
 and `✓` once all of its threads are resolved.
@@ -101,8 +101,8 @@ agent's instructions (`AGENTS.md`, `CLAUDE.md`, …):
 Code review threads for this repo live in .review/ and are managed with
 the magit-review CLI.
 
-- Run `magit-review threads` to see open threads, and
-  `magit-review show <id>` for context.
+- Run `magit-review threads --needs-reply --author <your-name>` to see
+  open threads waiting on you, and `magit-review show <id>` for context.
 - After addressing a thread, reply with
   `magit-review reply <id> --author <your-name> -m "..."`.
   Resolve it only if asked to.

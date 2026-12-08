@@ -798,6 +798,15 @@ SNIPPET is the anchored code, kept to show if the thread gets outdated."
   "Return non-nil if THREAD is open."
   (not (equal (plist-get thread :status) "resolved")))
 
+(defun magit-review-last-author (thread)
+  "Return the author of THREAD's latest comment."
+  (plist-get (car (last (plist-get thread :comments))) :author))
+
+(defun magit-review-awaiting-reply-p (thread me)
+  "Return non-nil if THREAD's latest comment is by someone other than ME.
+Author names are compared case-insensitively."
+  (not (string-equal-ignore-case (or (magit-review-last-author thread) "") (or me ""))))
+
 (defun magit-review-add-thread (root target anchor body author &optional snippet)
   "Add a new thread on ANCHOR to TARGET in ROOT.  Return the thread."
   (when (string-empty-p (string-trim body))
