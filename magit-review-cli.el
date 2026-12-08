@@ -45,7 +45,11 @@ Reading:
   list                         Reviews with open/resolved/outdated counts
   threads [TARGET] [--status open|resolved|all] [--all]
                                Threads (default: open ones in all reviews)
-  show THREAD [--context N]    Thread with surrounding diff context
+  show THREAD [--context N] [--max-lines N]
+                               Thread with what it refers to: the diff
+                               around a line; the file's changes for a
+                               file thread; the full commit message(s)
+                               and diffstat for a commit thread
   diff [TARGET]                Diff with old/new line numbers and threads
                                inline (use it to find line numbers)
 
@@ -162,6 +166,7 @@ Global options:
     ("--body-file" . body-file) ("--stdin" . nil) ("--file" . file)
     ("--line" . line) ("--lines" . lines) ("--old" . nil)
     ("--status" . status) ("--all" . nil) ("--context" . context)
+    ("--max-lines" . max-lines)
     ("--from" . from) ("--to" . to) ("--force" . nil)
     ("-h" . nil) ("--help" . nil))
   "Known options; the cdr names the value of options taking an argument.")
@@ -304,10 +309,7 @@ anchor is in the diff, `file' otherwise."
   (let* ((anchor (plist-get thread :anchor))
          (files (magit-review-target-diff root target n)))
     (pcase (plist-get anchor :kind)
-      ("commit" nil)
-      ("file"
-       (when-let* ((file (magit-review-diff-file files (plist-get anchor :path))))
-         (cons 'diff (seq-take (magit-review-diff-file-lines file) (* 4 (max n 3))))))
+      ((or "commit" "file") nil)
       (_
        (let* ((file (magit-review-diff-file files (plist-get anchor :path)))
               (lines (and file (magit-review-diff-file-lines file)))
@@ -338,32 +340,170 @@ anchor is in the diff, `file' otherwise."
                                             :anchored (<= (plist-get range :start) i
                                                           (plist-get range :end)))))))))))))
 
+(defun magit-review-cli--count (lines kind)
+  "Count parsed diff LINES of KIND."
+  (cl-count kind lines :key (lambda (l) (plist-get l :kind))))
+
+(defun magit-review-cli--file-summary (root target anchor n max-lines)
+  "Summarize the changes to ANCHOR's file in ROOT's TARGET.
+Hunks have N context lines; at most MAX-LINES diff lines are included
+\(0 means no limit).  Later hunks keep their header and counts."
+  (let* ((files (magit-review-target-diff root target n))
+         (f (or (magit-review-diff-file files (plist-get anchor :path))
+                (magit-review-diff-file files (plist-get anchor :old_path)))))
+    (if (null f)
+        (list :path (plist-get anchor :path) :old_path (plist-get anchor :old_path)
+              :status "unchanged" :binary nil :added 0 :deleted 0 :hunks nil :truncated nil)
+      (let* ((budget (if (> max-lines 0) max-lines most-positive-fixnum))
+             (all (magit-review-diff-file-lines f))
+             (truncated nil)
+             (hunks
+              (mapcar
+               (lambda (h)
+                 (let* ((lines (plist-get h :lines))
+                        (k (min budget (length lines))))
+                   (setq budget (- budget k))
+                   (when (< k (length lines)) (setq truncated t))
+                   (list :header (plist-get h :header)
+                         :old_start (plist-get h :old-start) :old_count (plist-get h :old-count)
+                         :new_start (plist-get h :new-start) :new_count (plist-get h :new-count)
+                         :added (magit-review-cli--count lines ?+)
+                         :deleted (magit-review-cli--count lines ?-)
+                         :total_lines (length lines)
+                         :lines (seq-take lines k))))
+               (plist-get f :hunks))))
+        (list :path (plist-get f :path) :old_path (plist-get f :old-path)
+              :status (plist-get f :status) :binary (and (plist-get f :binary) t)
+              :added (magit-review-cli--count all ?+) :deleted (magit-review-cli--count all ?-)
+              :hunks hunks :truncated truncated)))))
+
+(defun magit-review-cli--commit-summary (root target)
+  "Return full messages and diffstat of the commit(s) in ROOT's TARGET."
+  (let* ((tip (plist-get target :tip))
+         (base (plist-get target :base))
+         (range-p (equal (plist-get target :type) "range"))
+         (log (apply #'magit-review--git root "log" "--no-color"
+                     "--format=%H%x00%an <%ae>%x00%aI%x00%B%x1e"
+                     (if range-p (list "--reverse" (concat base ".." tip)) (list "-1" tip))))
+         (commits (cl-loop for rec in (split-string log "\x1e" t)
+                           for fields = (split-string (string-trim-left rec) "\0")
+                           when (>= (length fields) 4)
+                           collect (let ((msg (string-trim (nth 3 fields))))
+                                     (list :sha (nth 0 fields) :author (nth 1 fields)
+                                           :author_date (nth 2 fields)
+                                           :subject (car (split-string msg "\n"))
+                                           :message msg))))
+         (files (magit-review-target-diff root target 0))
+         (stat (mapcar (lambda (f)
+                         (let ((lines (magit-review-diff-file-lines f)))
+                           (list :path (plist-get f :path) :old_path (plist-get f :old-path)
+                                 :status (plist-get f :status)
+                                 :binary (and (plist-get f :binary) t)
+                                 :added (and (not (plist-get f :binary))
+                                             (magit-review-cli--count lines ?+))
+                                 :deleted (and (not (plist-get f :binary))
+                                               (magit-review-cli--count lines ?-)))))
+                       files)))
+    (list :commits commits
+          :stat stat
+          :files_changed (length stat)
+          :insertions (apply #'+ 0 (delq nil (mapcar (lambda (x) (plist-get x :added)) stat)))
+          :deletions (apply #'+ 0 (delq nil (mapcar (lambda (x) (plist-get x :deleted)) stat)))
+          :stat_text (string-trim-right
+                      (magit-review--git root "diff" "--no-color" "--no-ext-diff" "-M"
+                                         "--stat=100" (or base (magit-review--empty-tree root))
+                                         tip "--")))))
+
+(defun magit-review-cli--print-file-summary (file max-lines)
+  "Print FILE summary as produced by `magit-review-cli--file-summary'.
+MAX-LINES is the line budget, mentioned when output was truncated."
+  (let ((hunks (plist-get file :hunks)))
+    (magit-review-cli--print
+     "\nFile: %s%s (%s)%s"
+     (plist-get file :path)
+     (if (and (plist-get file :old_path)
+              (not (equal (plist-get file :old_path) (plist-get file :path))))
+         (format " (from %s)" (plist-get file :old_path))
+       "")
+     (plist-get file :status)
+     (cond ((plist-get file :binary) ", binary")
+           ((equal (plist-get file :status) "unchanged") ", not changed by this target")
+           (t (format "  +%d -%d in %d hunk%s" (plist-get file :added) (plist-get file :deleted)
+                      (length hunks) (if (= 1 (length hunks)) "" "s")))))
+    (when hunks
+      (magit-review-cli--print "\n  old   new │"))
+    (dolist (h hunks)
+      (let ((lines (plist-get h :lines))
+            (total (plist-get h :total_lines)))
+        (magit-review-cli--print "%s  (+%d -%d)%s" (plist-get h :header)
+                                 (plist-get h :added) (plist-get h :deleted)
+                                 (if (null lines) "  [not shown]" ""))
+        (dolist (l lines)
+          (magit-review-cli--print "%s" (magit-review-cli--format-line l)))
+        (when (and lines (< (length lines) total))
+          (magit-review-cli--print "  … %d more lines in this hunk" (- total (length lines))))))
+    (when (plist-get file :truncated)
+      (magit-review-cli--print "\n(Truncated at %d diff lines; use --max-lines 0 for everything.)"
+                               max-lines))))
+
+(defun magit-review-cli--print-commit-summary (commit)
+  "Print COMMIT summary as produced by `magit-review-cli--commit-summary'."
+  (dolist (c (plist-get commit :commits))
+    (magit-review-cli--print "\ncommit %s\nAuthor: %s\nDate:   %s\n\n%s"
+                             (plist-get c :sha) (plist-get c :author) (plist-get c :author_date)
+                             (magit-review-cli--indent (plist-get c :message) "    ")))
+  (magit-review-cli--print "\n%s" (plist-get commit :stat_text)))
+
 (defun magit-review-cli--cmd-show (root positional options)
-  "Show the thread in POSITIONAL from ROOT with its diff context.
+  "Show the thread in POSITIONAL from ROOT with what it refers to.
 OPTIONS set how much context to include."
   (pcase-let* ((id (magit-review-cli--id-arg positional "thread"))
                (`(,key ,review ,thread) (magit-review-find-thread root id))
                (target (plist-get review :target))
+               (anchor (plist-get thread :anchor))
                (n (string-to-number (or (magit-review-cli--opt options "--context") "3")))
-               (context (condition-case nil
-                            (magit-review-cli--context root target thread n)
-                          (magit-review-error nil))))
+               (max-lines (string-to-number (or (magit-review-cli--opt options "--max-lines") "120")))
+               (kind (plist-get anchor :kind))
+               (context (and (equal kind "line")
+                             (condition-case nil
+                                 (magit-review-cli--context root target thread n)
+                               (magit-review-error nil))))
+               (file (and (equal kind "file")
+                          (condition-case nil
+                              (magit-review-cli--file-summary root target anchor n max-lines)
+                            (magit-review-error nil))))
+               (commit (and (equal kind "commit")
+                            (condition-case nil
+                                (magit-review-cli--commit-summary root target)
+                              (magit-review-error nil)))))
     (if magit-review-cli--json
         (magit-review-cli--print-json
          (append (list :review key :target target)
                  thread
-                 (list :context_kind (and context (symbol-name (car context)))
+                 (list :context_kind (cond (context (symbol-name (car context)))
+                                           (file "file_diff")
+                                           (commit "commit"))
                        :context (mapcar (lambda (l)
                                           (append (magit-review-cli--line-json l)
                                                   (list :anchored (and (plist-get l :anchored) t))))
-                                        (cdr context)))))
+                                        (cdr context)))
+                 (when file
+                   (list :file (plist-put (copy-sequence file) :hunks
+                                          (mapcar (lambda (h)
+                                                    (plist-put (copy-sequence h) :lines
+                                                               (mapcar #'magit-review-cli--line-json
+                                                                       (plist-get h :lines))))
+                                                  (plist-get file :hunks)))))
+                 (when commit
+                   (list :commit (cl-loop for (k v) on commit by #'cddr
+                                          unless (eq k :stat_text) append (list k v))))))
       (magit-review-cli--print "Thread %s [%s] on %s %s"
                                (plist-get thread :id)
                                (magit-review-cli--thread-flags thread)
                                (magit-review-cli--key-label key)
                                (magit-review-cli--first-line (plist-get target :subject) 60))
       (magit-review-cli--print "Anchor: %s%s"
-                               (magit-review-anchor-label (plist-get thread :anchor))
+                               (magit-review-anchor-label anchor)
                                (if (equal (plist-get thread :status) "resolved")
                                    (format "  (resolved by %s)" (or (plist-get thread :resolved_by) "?"))
                                  ""))
@@ -375,6 +515,8 @@ OPTIONS set how much context to include."
         (dolist (l (cdr context))
           (magit-review-cli--print "%s" (magit-review-cli--format-line
                                          l (if (plist-get l :anchored) "> " "  ")))))
+       (file (magit-review-cli--print-file-summary file max-lines))
+       (commit (magit-review-cli--print-commit-summary commit))
        ((plist-get thread :snippet)
         (magit-review-cli--print "\nOriginal snippet:\n%s"
                                  (magit-review-cli--indent

@@ -243,7 +243,8 @@ magit-review [-C DIR] [--json] COMMAND [ARGS]
 
 list                         reviews with open/resolved/outdated counts
 threads [TARGET] [--status open|resolved|all] [--all]
-show THREAD [--context N]    thread plus surrounding diff (or file) context
+show THREAD [--context N] [--max-lines N]
+                             thread plus what it is about (see below)
 diff [TARGET]                numbered diff with threads inline
 comment TARGET [--file PATH [--line N | --lines A-B] [--old]] BODY
 reply THREAD BODY            resolve THREAD [BODY]     reopen THREAD [BODY]
@@ -262,6 +263,23 @@ BODY: -m TEXT | --body-file FILE | --stdin
 - Line numbers refer to the new side (the tip) by default.  Use `--old`
   for removed lines.  `magit-review diff` prints both columns, so agents
   don't have to count lines.
+- `show` is self-contained, so agents don't need a separate `git show`.
+  What it adds depends on what the thread is anchored to:
+  - **A line or region:** the surrounding diff, with anchored lines marked
+    `>` (or the file's content, if the lines aren't in the diff).  JSON:
+    `context_kind` is `"diff"` or `"file"`, with the lines in `context`.
+  - **A file:** the file's status and `+/-` totals, then its hunks with
+    line numbers, up to `--max-lines` diff lines (default 120; `0` means
+    no limit).  Past the budget, the remaining hunks keep their header
+    and counts, so the overall shape of the change is still visible.
+    JSON: `context_kind` is `"file_diff"`, and `file` holds `status`,
+    `added`, `deleted`, `truncated` and `hunks` (each with its header,
+    ranges, counts and `lines`).
+  - **A commit or range:** the full message of every commit and the
+    diffstat.  JSON: `context_kind` is `"commit"`, and `commit` holds
+    `commits` (`sha`, `author`, `author_date`, `subject`, `message`),
+    `stat` (per file `status`, `added`, `deleted`, `binary`),
+    `files_changed`, `insertions` and `deletions`.
 - With `--json`, every command prints JSON.  Exit codes: `0` ok, `1`
   error, `2` usage error.
 

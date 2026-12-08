@@ -354,10 +354,11 @@ and a holder only ever removes its own lock."
 ;;;; JSON
 
 (defconst magit-review--array-keys
-  '(:threads :comments :history :snippet :hunks :lines :files :context)
+  '(:threads :comments :history :snippet :hunks :lines :files :context
+             :commits :stat)
   "Keys whose values are JSON arrays, even when empty.")
 
-(defconst magit-review--boolean-keys '(:outdated)
+(defconst magit-review--boolean-keys '(:outdated :binary :truncated :anchored)
   "Keys whose values are JSON booleans.")
 
 (defun magit-review--plist-p (value)

@@ -444,5 +444,57 @@
     (should (equal (plist-get f :old-path) "bin file.dat"))
     (should (plist-get f :binary))))
 
+(ert-deftest magit-review-cli-show-file-and-commit-context ()
+  (magit-review-test-with-repo
+   (let* ((long (mapconcat (lambda (i) (format "line %d" i)) (number-sequence 1 60) "\n"))
+          (_base (magit-review-test-commit "base" "a.txt" (concat long "\n") "b.txt" "b\n"))
+          (edited (replace-regexp-in-string
+                   "line 50" "line 50 changed"
+                   (replace-regexp-in-string "line 5$" "line 5 changed" long)))
+          (c (magit-review-test-commit "Edit a\n\nA longer body explaining\nthe change." "a.txt"
+                                       (concat edited "\n") "b.txt" "b\nbb\n"))
+          (file-id (plist-get (magit-review-test-cli-json "comment" c "--file" "a.txt" "-m" "f") :id))
+          (commit-id (plist-get (magit-review-test-cli-json "comment" c "-m" "all") :id)))
+     ;; File thread: every hunk of the file, with counts.
+     (let* ((shown (magit-review-test-cli-json "show" file-id))
+            (file (plist-get shown :file)))
+       (should (equal (plist-get shown :context_kind) "file_diff"))
+       (should (equal (plist-get file :status) "modified"))
+       (should (equal (list (plist-get file :added) (plist-get file :deleted)) '(2 2)))
+       (should (= 2 (length (plist-get file :hunks))))
+       (should-not (plist-get file :truncated))
+       (should (cl-some (lambda (l) (equal (plist-get l :text) "line 50 changed"))
+                        (plist-get (cadr (plist-get file :hunks)) :lines))))
+     (let ((text (magit-review-test-cli-ok "show" file-id)))
+       (should (string-match-p "File: a.txt (modified)  \\+2 -2 in 2 hunks" text))
+       (should (string-match-p "line 50 changed" text)))
+     ;; With a small budget later hunks keep only header and counts.
+     (let* ((file (plist-get (magit-review-test-cli-json "show" file-id "--max-lines" "5") :file))
+            (hunks (plist-get file :hunks)))
+       (should (eq (plist-get file :truncated) t))
+       (should (= 5 (length (plist-get (car hunks) :lines))))
+       (should (null (plist-get (cadr hunks) :lines)))
+       (should (plist-get (cadr hunks) :header)))
+     (should (string-match-p "\\[not shown\\]"
+                             (magit-review-test-cli-ok "show" file-id "--max-lines" "5")))
+     ;; Commit thread: full message and diffstat.
+     (let* ((shown (magit-review-test-cli-json "show" commit-id))
+            (commit (plist-get shown :commit)))
+       (should (equal (plist-get shown :context_kind) "commit"))
+       (should (equal (plist-get (car (plist-get commit :commits)) :message)
+                      "Edit a\n\nA longer body explaining\nthe change."))
+       (should (equal (plist-get commit :files_changed) 2))
+       (should (equal (mapcar (lambda (f) (list (plist-get f :path) (plist-get f :added)))
+                              (plist-get commit :stat))
+                      '(("a.txt" 2) ("b.txt" 1)))))
+     (let ((text (magit-review-test-cli-ok "show" commit-id)))
+       (should (string-match-p "    A longer body explaining" text))
+       (should (string-match-p "2 files changed" text)))
+     ;; A range lists every commit's message.
+     (let* ((c2 (magit-review-test-commit "Second" "c.txt" "c\n"))
+            (rid (plist-get (magit-review-test-cli-json "comment" (concat c "~1.." c2) "-m" "r") :id))
+            (commits (plist-get (plist-get (magit-review-test-cli-json "show" rid) :commit) :commits)))
+       (should (equal (mapcar (lambda (x) (plist-get x :subject)) commits) '("Edit a" "Second")))))))
+
 (provide 'magit-review-core-test)
 ;;; magit-review-core-test.el ends here
