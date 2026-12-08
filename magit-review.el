@@ -99,6 +99,17 @@ indented) and Markdown tables are never wrapped."
                  (natnum :tag "At most N columns")
                  (const :tag "Don't wrap" nil)))
 
+(defcustom magit-review-navigation-scope 'all
+  "Which threads `{' and `}' visit, within a commit and across commits.
+`all' visits every thread, including resolved ones (they are collapsed
+and quick to pass); `open' only open threads; `needs-reply' only open
+threads whose latest comment is not yours.  Cycle it with
+`magit-review-cycle-navigation-scope' (`; s')."
+  :group 'magit-review
+  :type '(choice (const :tag "All threads" all)
+                 (const :tag "Open threads" open)
+                 (const :tag "Open threads awaiting your reply" needs-reply)))
+
 (defcustom magit-review-edit-major-mode nil
   "Major mode for comment editing buffers.
 If nil, use `markdown-mode' when available, else `text-mode'."
@@ -177,6 +188,9 @@ If nil, use `markdown-mode' when available, else `text-mode'."
 
 (defvar-local magit-review--merge nil
   "Non-nil if the current revision is a merge (combined diff).")
+
+(defvar-local magit-review--threads nil
+  "Threads rendered in the current buffer.")
 
 (defvar-local magit-review--placements nil
   "Thread placements of the last render.
@@ -486,7 +500,8 @@ verbatim.  Explicit line breaks are always preserved."
 (defun magit-review--render ()
   "Render review threads into the current revision or diff buffer."
   (remove-overlays (point-min) (point-max) 'magit-review t)
-  (setq magit-review--placements nil)
+  (setq magit-review--placements nil
+        magit-review--threads nil)
   (setq magit-review--rendered-width (magit-review--body-width))
   (when (and magit-review--root magit-review--target)
     (setq magit-review--rendered-stamp (magit-review--store-stamp magit-review--root))
@@ -499,6 +514,7 @@ verbatim.  Explicit line breaks are always preserved."
                                        (null magit-review-show-resolved)
                                        (not (cdr (assoc (plist-get th :id) magit-review--expanded)))))
                      (plist-get review :threads))))
+      (setq magit-review--threads threads)
       (when threads
         (let ((scan (magit-review--scan))
               (by-pos (make-hash-table :test #'equal))
@@ -1075,31 +1091,159 @@ file heading the file, elsewhere the whole commit or range."
   (magit-review--render)
   (message "Review threads %s" (if magit-review--hidden "hidden" "shown")))
 
+(defun magit-review--in-scope-p (thread me &optional scope)
+  "Return non-nil if THREAD is visited in navigation SCOPE for author ME.
+SCOPE defaults to `magit-review-navigation-scope'."
+  (pcase (or scope magit-review-navigation-scope)
+    ('open (magit-review-open-p thread))
+    ('needs-reply (and (magit-review-open-p thread) (magit-review-awaiting-reply-p thread me)))
+    (_ t)))
+
+(defun magit-review--scope-label (&optional scope)
+  "Return a short label for navigation SCOPE."
+  (pcase (or scope magit-review-navigation-scope)
+    ('open "open")
+    ('needs-reply "needs my reply")
+    (_ "all")))
+
 (defun magit-review--thread-positions ()
-  "Return the buffer positions of rendered threads."
-  (sort (delete-dups
-         (cl-loop for p in magit-review--placements
-                  when (plist-get p :ids)
-                  collect (if (eq (plist-get p :type) 'commit)
-                              (plist-get p :pos)
-                            (plist-get p :beg))))
-        #'<))
+  "Return the buffer positions of rendered threads in the navigation scope."
+  (let ((me (magit-review--me)))
+    (sort (delete-dups
+           (cl-loop for p in magit-review--placements
+                    when (cl-some (lambda (id)
+                                    (when-let* ((th (cl-find id magit-review--threads
+                                                             :key (lambda (x) (plist-get x :id))
+                                                             :test #'equal)))
+                                      (magit-review--in-scope-p th me)))
+                                  (plist-get p :ids))
+                    collect (if (eq (plist-get p :type) 'commit)
+                                (plist-get p :pos)
+                              (plist-get p :beg))))
+          #'<)))
+
+(defvar magit-review--pending-jump nil
+  "(BUFFER DIRECTION COMMIT) previewed at a commit boundary by `{' or `}'.")
+
+(defun magit-review--log-order (root)
+  "Return commits reachable from HEAD and branches in ROOT, newest first.
+This is the order of Magit's log and status buffers."
+  (magit-review--git-lines root "rev-list" "--topo-order" "HEAD" "--branches"))
+
+(defun magit-review--adjacent-commit (direction)
+  "Return (COMMIT . REVIEW) of the next reviewed commit in DIRECTION.
+DIRECTION is `next' (older, down the log) or `previous' (newer).  Only
+commits with threads in the navigation scope count."
+  (let* ((root magit-review--root)
+         (current (plist-get magit-review--target :tip))
+         (me (magit-review--me))
+         (candidates (make-hash-table :test #'equal)))
+    (dolist (key (magit-review-list-keys root))
+      (unless (or (string-search ".." key) (equal key current))
+        (let ((review (ignore-errors (magit-review-read root key))))
+          (when (cl-some (lambda (th) (magit-review--in-scope-p th me))
+                         (plist-get review :threads))
+            (puthash key review candidates)))))
+    (when (> (hash-table-count candidates) 0)
+      (let* ((order (magit-review--log-order root))
+             (older (cdr (member current order))))
+        (unless (member current order)
+          (user-error "%s is not on HEAD or a branch, so there is no next/previous commit"
+                      (substring current 0 7)))
+        (cl-loop for sha in (if (eq direction 'next)
+                                older
+                              (cdr (member current (reverse order))))
+                 when (gethash sha candidates)
+                 return (cons sha (gethash sha candidates)))))))
+
+(defun magit-review--jump-to-commit (commit direction)
+  "Show COMMIT and move to its first or last thread.
+DIRECTION is `next' for the first thread, `previous' for the last."
+  (setq magit-review--pending-jump nil)
+  (magit-show-commit commit)
+  (when-let* ((buf (cl-find-if
+                    (lambda (b)
+                      (with-current-buffer b
+                        (and (derived-mode-p 'magit-revision-mode)
+                             magit-review--target
+                             (equal (plist-get magit-review--target :tip) commit))))
+                    (mapcar #'window-buffer (window-list)))))
+    (select-window (get-buffer-window buf))
+    (when-let* ((positions (magit-review--thread-positions)))
+      (goto-char (if (eq direction 'next) (car positions) (car (last positions))))
+      (magit-section-update-highlight))
+    (message "%s %s" (substring commit 0 7)
+             (or (plist-get magit-review--target :subject) ""))))
+
+(defun magit-review--navigate (direction command)
+  "Move to the next thread in DIRECTION, crossing commits at the boundary.
+COMMAND is the invoking command, used to detect a repeated key."
+  (magit-review--assert-target)
+  (let* ((positions (magit-review--thread-positions))
+         (pos (if (eq direction 'next)
+                  (cl-find-if (lambda (p) (> p (pos-eol))) positions)
+                (cl-find-if (lambda (p) (< p (pos-bol))) (reverse positions))))
+         (keys (and (eq this-command command) (key-description (this-command-keys))))
+         (key (if (and keys (not (string-empty-p keys)) (not (string-search " " keys)))
+                  keys
+                (if (eq direction 'next) "}" "{")))
+         (word (if (eq direction 'next) "next" "previous")))
+    (cond
+     (pos
+      (setq magit-review--pending-jump nil)
+      (goto-char pos)
+      (magit-section-update-highlight))
+     ((not (and (derived-mode-p 'magit-revision-mode)
+                (equal (plist-get magit-review--target :type) "commit")))
+      (user-error "No %s review thread in this range (scope: %s)"
+                  word (magit-review--scope-label)))
+     ((and (eq last-command command)
+           (equal (butlast magit-review--pending-jump) (list (current-buffer) direction)))
+      (magit-review--jump-to-commit (nth 2 magit-review--pending-jump) direction))
+     (t
+      (pcase-let ((`(,commit . ,review) (magit-review--adjacent-commit direction)))
+        (unless commit
+          (setq magit-review--pending-jump nil)
+          (user-error "No %s review thread or reviewed commit (scope: %s)"
+                      word (magit-review--scope-label)))
+        (setq magit-review--pending-jump (list (current-buffer) direction commit))
+        (message "No %s thread here.  %s commit: %s %s  %s — press %s again to open it"
+                 word (capitalize word) (substring commit 0 7)
+                 (magit-review--badge (magit-review--thread-counts
+                                       (plist-get review :threads) (magit-review--me)))
+                 (magit-review--first-line (plist-get (plist-get review :target) :subject) 50)
+                 key))))))
 
 (defun magit-review-next-thread ()
-  "Move to the next commented line."
+  "Move to the next thread in `magit-review-navigation-scope'.
+After the last thread of a commit, preview the next (older) reviewed
+commit; pressing the key again opens it at its first thread.  Range
+diff buffers stay within the range."
   (interactive)
-  (magit-review--assert-target)
-  (if-let* ((pos (cl-find-if (lambda (p) (> p (pos-eol))) (magit-review--thread-positions))))
-      (progn (goto-char pos) (magit-section-update-highlight))
-    (user-error "No next review thread")))
+  (magit-review--navigate 'next 'magit-review-next-thread))
 
 (defun magit-review-previous-thread ()
-  "Move to the previous commented line."
+  "Move to the previous thread in `magit-review-navigation-scope'.
+Before the first thread of a commit, preview the previous (newer)
+reviewed commit; pressing the key again opens it at its last thread.
+Range diff buffers stay within the range."
   (interactive)
-  (magit-review--assert-target)
-  (if-let* ((pos (cl-find-if (lambda (p) (< p (pos-bol))) (reverse (magit-review--thread-positions)))))
-      (progn (goto-char pos) (magit-section-update-highlight))
-    (user-error "No previous review thread")))
+  (magit-review--navigate 'previous 'magit-review-previous-thread))
+
+(defun magit-review-cycle-navigation-scope ()
+  "Cycle `magit-review-navigation-scope' between all, open and needs-reply."
+  (interactive)
+  (setq magit-review-navigation-scope
+        (pcase magit-review-navigation-scope
+          ('all 'open)
+          ('open 'needs-reply)
+          (_ 'all)))
+  (setq magit-review--pending-jump nil)
+  (message "Thread navigation scope: %s" (magit-review--scope-label)))
+
+(defun magit-review--scope-description ()
+  "Describe the navigation scope for the review menu."
+  (format "Scope: %s" (propertize (magit-review--scope-label) 'face 'transient-value)))
 
 (defun magit-review--goto-thread (id)
   "Move point to the rendered thread ID in the current buffer."
@@ -1277,6 +1421,8 @@ With prefix argument FORCE, append to an existing foreign hook."
    ["Navigate"
     ("n" "Next thread" magit-review-next-thread :transient t)
     ("p" "Previous thread" magit-review-previous-thread :transient t)
+    ("s" magit-review-cycle-navigation-scope :description magit-review--scope-description
+     :transient t)
     ("t" "Show / hide all" magit-review-toggle-display)
     ("l" "List threads" magit-review-list)]
    ["Rewrites"

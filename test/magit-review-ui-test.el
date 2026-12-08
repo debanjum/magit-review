@@ -376,5 +376,100 @@
                        (list :status "resolved" :comments '((:author "Claude"))))))
     (should (equal (magit-review--thread-counts threads "Tester") '(1 1 1)))))
 
+(defun magit-review-test--revision-window-state ()
+  "Return (COMMIT LINE) shown in the selected window's revision buffer."
+  (with-current-buffer (window-buffer (selected-window))
+    (list (plist-get magit-review--target :tip)
+          (buffer-substring-no-properties (pos-bol) (pos-eol)))))
+
+(ert-deftest magit-review-ui-cross-commit-navigation ()
+  (magit-review-test-with-magit
+   (let* ((magit-review-navigation-scope 'all)
+          (_ (magit-review-test-commit "base" "a.txt" "a\n"))
+          (c1 (magit-review-test-commit "one" "b.txt" "b1\nb2\n"))
+          (c2 (magit-review-test-commit "two" "c.txt" "c1\n"))
+          (_unreviewed (magit-review-test-commit "plain" "d.txt" "d\n"))
+          (c3 (magit-review-test-commit "three" "e.txt" "e1\ne2\n"))
+          (root default-directory))
+     (cl-flet ((add (commit line body author)
+                 (let ((target (magit-review-commit-target root commit)))
+                   (magit-review-add-thread
+                    root target
+                    (list :kind "line" :path (car (split-string (magit-review--git root "show" "--format="
+                                                                                   "--name-only" commit)))
+                          :old_path nil :old nil :new (list :start line :end line))
+                    body author))))
+       (add c1 1 "c1 first, agent asks" "Claude")
+       (add c1 2 "c1 second" "Claude")
+       (add c2 1 "c2 mine" "Tester")         ; waiting on others
+       (add c3 1 "c3 agent asks" "Claude")
+       (magit-review-set-status root (plist-get (add c3 2 "c3 done" "Claude") :id) "resolved" "Tester"))
+     (magit-show-commit c3)
+     (select-window (get-buffer-window (magit-get-mode-buffer 'magit-revision-mode)))
+     (goto-char (point-min))
+     ;; Within the commit: both threads (resolved included in `all').
+     (magit-review-next-thread)
+     (should (equal (cadr (magit-review-test--revision-window-state)) "+e1"))
+     (magit-review-next-thread)
+     (should (equal (cadr (magit-review-test--revision-window-state)) "+e2"))
+     ;; Past the last thread: preview only, stay in the commit.
+     (let ((last-command 'magit-reverse))
+       (magit-review-next-thread))
+     (should (equal (car (magit-review-test--revision-window-state)) c3))
+     (should (equal (nth 2 magit-review--pending-jump) c2))
+     ;; A different command in between previews again instead of jumping.
+     (let ((last-command 'next-line))
+       (magit-review-next-thread))
+     (should (equal (car (magit-review-test--revision-window-state)) c3))
+     ;; Repeating the key jumps down the log (older), skipping the
+     ;; unreviewed commit, to the first thread.
+     (let ((last-command 'magit-review-next-thread))
+       (magit-review-next-thread))
+     (should (equal (magit-review-test--revision-window-state) (list c2 "+c1")))
+     ;; `{' before the first thread goes back up to c3's last thread.
+     (let ((last-command 'magit-review-next-thread))
+       (magit-review-previous-thread))
+     (should (equal (nth 2 magit-review--pending-jump) c3))
+     (let ((last-command 'magit-review-previous-thread))
+       (magit-review-previous-thread))
+     (should (equal (magit-review-test--revision-window-state) (list c3 "+e2")))
+     ;; Scope `needs-reply': resolved threads and c2 (you wrote last)
+     ;; are skipped, within and across commits.
+     (let ((magit-review-navigation-scope 'needs-reply))
+       (goto-char (point-min))
+       (magit-review-next-thread)
+       (should (equal (cadr (magit-review-test--revision-window-state)) "+e1"))
+       (let ((last-command 'magit-reverse)) (magit-review-next-thread))
+       (should (equal (nth 2 magit-review--pending-jump) c1))
+       (let ((last-command 'magit-review-next-thread)) (magit-review-next-thread))
+       (should (equal (magit-review-test--revision-window-state) (list c1 "+b1")))
+       (magit-review-next-thread)
+       (should (equal (cadr (magit-review-test--revision-window-state)) "+b2"))
+       ;; Nothing older is reviewed.
+       (let ((last-command 'magit-reverse))
+         (should-error (magit-review-next-thread) :type 'user-error)))
+     ;; Scope `open' keeps c2 (open) but skips c3's resolved thread.
+     (let ((magit-review-navigation-scope 'open))
+       (magit-show-commit c3)
+       (goto-char (point-max))
+       (magit-review-previous-thread)
+       (should (equal (cadr (magit-review-test--revision-window-state)) "+e1"))
+       (let ((last-command 'magit-reverse)) (magit-review-next-thread))
+       (should (equal (nth 2 magit-review--pending-jump) c2)))
+     ;; Range buffers stay within the range.
+     (magit-diff-range (concat c2 ".." c3))
+     (with-current-buffer (magit-get-mode-buffer 'magit-diff-mode)
+       (goto-char (point-max))
+       (let ((last-command 'magit-review-next-thread))
+         (should-error (magit-review-next-thread) :type 'user-error))))
+   ;; Cycling the scope.
+   (let ((magit-review-navigation-scope 'all))
+     (magit-review-cycle-navigation-scope)
+     (should (eq magit-review-navigation-scope 'open))
+     (magit-review-cycle-navigation-scope)
+     (should (eq magit-review-navigation-scope 'needs-reply))
+     (magit-review-cycle-navigation-scope)
+     (should (eq magit-review-navigation-scope 'all)))))
+
 (provide 'magit-review-ui-test)
 ;;; magit-review-ui-test.el ends here

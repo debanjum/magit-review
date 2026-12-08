@@ -82,7 +82,8 @@ diff (`d r` with `A..B`), then press `;` for the review menu.
 | `; ;` | Comment on the region, line, hunk, file or commit at point |
 | `; r` | Reply to the thread at point |
 | `; x` | Resolve or reopen it |
-| `}` / `{` | Next / previous thread |
+| `}` / `{` | Next / previous thread, continuing into neighbouring reviewed commits |
+| `; s` | Choose which threads `}` and `{` visit: all, open, or awaiting your reply |
 | `; l` | List the repository's open threads (`r` keeps those awaiting your reply) |
 
 Log and status buffers badge every reviewed commit, so you can scan a

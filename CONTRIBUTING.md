@@ -182,7 +182,8 @@ line it is anchored to.
 | `; e` / `; k` | `magit-review-edit` / `magit-review-delete` | Edit or delete a comment or a whole thread |
 | `; TAB` | `magit-review-toggle-thread` | Expand or collapse a thread (resolved threads start collapsed) |
 | `; t` | `magit-review-toggle-display` | Hide or show all threads (hidden threads show as `[N threads]`) |
-| `}` / `{` | `magit-review-next-thread` / `-previous-thread` | Jump between commented lines |
+| `}` / `{` | `magit-review-next-thread` / `-previous-thread` | Next or previous thread in the current scope, continuing into adjacent reviewed commits (see below) |
+| `; s` | `magit-review-cycle-navigation-scope` | Cycle the navigation scope: `all` → `open` → `needs my reply` |
 | `; l` | `magit-review-list` | List open threads in the repo (`RET` visits, `x` resolves, `a` shows resolved too, `r` shows only threads awaiting your reply) |
 | `; R` | `magit-review-reanchor` | Carry threads of rewritten commits forward now (`C-u` asks for the old and new commit) |
 | `; H` | `magit-review-install-hook` | Install the post-rewrite hook |
@@ -215,6 +216,36 @@ It uses the same rule as `magit-review threads --needs-reply`:
 Hover over a badge to see the counts spelled out.  "You" is
 `magit-review-author`, or git's `user.name` if that isn't set.
 
+#### Moving across commits
+
+`}` and `{` visit the threads in `magit-review-navigation-scope`:
+
+- `all` (default): every thread.  Resolved threads are included; they
+  are collapsed, so they're quick to pass.
+- `open`: only open threads.
+- `needs-reply`: only open threads whose latest comment isn't yours.
+  This is the same rule as the `●` badge and `threads --needs-reply`.
+
+Cycle the scope with `; s`; the menu shows the current value.  It
+applies everywhere: within a commit and when moving between commits.
+
+In a commit buffer, pressing `}` after the last thread in scope doesn't
+move.  Instead, the echo area previews the next reviewed commit that has
+threads in scope, for example
+`Next commit: 9d810a7 ●1  Add b file — press } again to open it`.
+Pressing the same key again right away (as the very next command) opens
+that commit in the revision buffer at its first thread in scope.  `{`
+works the same way upward: it opens the previous commit at its last
+thread in scope.  Any other command in between cancels the jump, and the
+next press previews again.
+
+Commits are ordered as in Magit's log and status buffers: newest first,
+following history reachable from HEAD and your branches.  So `}` moves
+down to older commits and `{` up to newer ones.  Commits without
+threads in scope are skipped.  Range diff buffers (`A..B`) don't cross
+into other commits: `{` and `}` stop at the range's first and last
+thread.
+
 ### Options
 
 Customize them with `M-x customize-group RET magit-review`.
@@ -223,6 +254,8 @@ Customize them with `M-x customize-group RET magit-review`.
   `user.name`).
 - `magit-review-show-resolved`: how resolved threads show in diff
   buffers: `collapsed` (default), `t` or `nil`.
+- `magit-review-navigation-scope`: which threads `}` and `{` visit:
+  `all` (default), `open` or `needs-reply`.
 - `magit-review-wrap-width`: `window` (default) fits comments to the
   window, an integer N caps rows at N columns, and `nil` disables
   wrapping.
