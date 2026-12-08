@@ -1,0 +1,336 @@
+# Contributing to magit-review
+
+Thanks for your interest!  This guide covers working on magit-review, how
+it's built and why, and the full reference that the [README](README.md)
+leaves out.
+
+- [Development](#development)
+- [Architecture](#architecture)
+- [Reference](#reference): [Emacs](#emacs), [options](#options),
+  [CLI](#cli) and [store format](#store-format-v1)
+
+## Development
+
+```sh
+make compile    # byte-compile with warnings as errors
+make test       # ERT: core, CLI (spawns bin/magit-review), Magit UI in batch
+```
+
+The Makefile finds Magit and its dependencies in a straight.el build
+tree (`~/.emacs.d/straight/build`, or `STRAIGHT_BUILD=...`), else among
+the packages installed with package.el.  Set `MAGIT_LOAD_PATH="-L ..."`
+to point it elsewhere.
+
+A few conventions keep the project easy to change:
+
+- `magit-review-core.el` must not depend on Magit.  The CLI loads it in
+  `emacs -Q --batch`, where it has to start fast.
+- Tests run against real temporary git repositories (see
+  `test/magit-review-test-helpers.el`), and CLI tests spawn the real
+  `bin/magit-review`.  Fake only external boundaries.
+- Magit buffers are only ever decorated with overlays; their text never
+  changes (see [Overlay-only rendering](#overlay-only-rendering)).
+- Everything writes to the store through the core, under its lock.
+  Nothing edits `.review/*.json` directly.
+
+Files:
+
+- `magit-review-core.el`: storage, locking, JSON, diff parsing, anchors,
+  re-anchoring and hook management.  It needs no Magit.
+- `magit-review-cli.el` and `bin/magit-review`: the agent CLI.
+- `magit-review.el`: the Magit UI, including rendering, commands, the
+  compose buffer, log badges, live refresh and the thread list.
+- `test/`: ERT suites for the core, the CLI and the Magit UI.
+
+## Architecture
+
+### One core, no daemon
+
+```mermaid
+flowchart LR
+    ui["Magit UI<br/>magit-review.el"] --> core
+    agents["Agents and scripts"] --> cli
+    hook["git post-rewrite hook"] --> cli
+    cli["magit-review CLI<br/>magit-review-cli.el<br/>in emacs -Q --batch"] --> core
+    core["magit-review-core.el<br/>store · locks · anchors · re-anchoring"] --> store[(".review/*.json")]
+    core --> git[("git")]
+```
+
+Everything that reads or writes the store lives in
+`magit-review-core.el`, which depends only on Emacs and git.  The Magit
+UI loads it directly.  Every other client goes through the CLI:
+`bin/magit-review`, a small shell wrapper, runs `magit-review-cli.el` in
+`emacs -Q --batch`, in about 0.1s per call.
+
+Because the UI and the CLI share one implementation, they can't drift
+apart on format, anchoring or locking.  There is no review daemon to
+keep alive: Emacs, agents and git hooks coordinate only through files on
+disk.
+
+### Overlay-only rendering
+
+Threads, fringe markers and log badges are overlays only.  The buffer
+text never changes, so hunk staging, applying and reversing, region
+selection, `magit-diff-refine-hunk` and section collapsing all behave as
+before.  The test suite checks this, including reversing a hunk from a
+revision buffer that has threads on it.  Threads in a collapsed hunk are
+hidden along with it.
+
+Overlays are rebuilt from `magit-refresh-buffer-hook` after every Magit
+refresh.  When another process writes to the store, a timer
+(`magit-review-poll-interval`, default 1 second) notices and re-renders
+the visible review buffers.  That only touches overlays, so Magit
+doesn't refresh.
+
+### Why the store lives in the worktree
+
+By default the store is a plain `.review/` directory at the top of the
+worktree.  On first use, `/.review/` is added to `.git/info/exclude`.
+That file is local and never committed, so `.gitignore` is left alone and
+`git status`, `git add -A` and `git stash -u` all ignore the store.
+
+It lives there rather than in `.git/review/` because agents need to
+reach it:
+
+- **Agent sandboxes protect `.git/`.**  Recent Codex releases keep `.git/`
+  read-only in workspace-write mode, and other agents commonly gate writes
+  there behind extra permission prompts.  A store inside `.git/` would get
+  in the way of the agents this tool exists for.  `.review/` is an
+  ordinary workspace path.
+- **It's easy to find.**  Agents and people can `ls .review` and read
+  its README, and jump to the files from dired.
+- **It doesn't clutter searches.**  ripgrep and most agent search tools
+  respect `info/exclude`, so review JSON doesn't show up in code
+  searches.
+
+The trade-offs:
+
+- **`git clean -x` deletes it** (including `-fdx` and `-X`); plain
+  `git clean -fd` does not.
+- **Each linked worktree has its own `.review/`.**  This matches the
+  single-checkout workflow.
+
+### Locking and concurrency
+
+Every write is a read-modify-write under a repository-wide lock: a
+`.lock` directory in the store, taken with `mkdir`, which is atomic
+across processes.  The lock records its owner (host, process id and a
+random token).  A lock whose owner process has died on this host is
+broken at once; any other lock is treated as stale after 60 seconds.
+Breakers serialize on a short-lived `.lock.break` lock and only remove
+the lock if it still carries the owner token they found stale, so a lock
+that was released and taken again in the meantime is never touched.
+
+Files are replaced by writing a temp file in the store and renaming it
+over the target, so readers (Emacs, an agent running `cat`, or another
+CLI call) only ever see a complete old or new file.  Parallel agents
+can't clobber each other's writes.  The tests run 8 concurrent CLI
+writers against one thread and check that every reply lands.
+
+Reading the JSON directly is always safe.  Writes should go through the
+CLI.
+
+### Amend and rebase
+
+When commit `X` is rewritten into `X'`, every review whose tip (or, for
+ranges, base) is `X` moves to `X'`.  Each anchored range is then mapped
+through `git diff -U0` between the old and new version of the same file:
+
+- tip-side lines map through `X:path` → `X':path`
+- base-side lines map through `X^:path` → `X'^:path`
+- renames are followed
+
+Lines that only moved are shifted, and the thread stays current.  A thread
+becomes *outdated* only if one of its own lines changed or was deleted, or
+something was inserted inside a multi-line range.  Outdated threads keep
+their best-guess position and show the code they were originally about.
+When commits are squashed, their threads are merged into one review.
+
+How rewrites are detected:
+
+1. **With the hook** (`magit-review install-hook`): git's `post-rewrite`
+   hook passes old→new pairs straight to `magit-review reanchor --stdin`.
+   This is exact, and covers `commit --amend`, `rebase` (including
+   `--autosquash`, fixups and squashes) and Magit's commands built on
+   them.  The installer respects `core.hooksPath`.  It won't overwrite a
+   hook it didn't create unless you pass `--force` (or `C-u` in Emacs),
+   and then it appends its block.
+2. **Without the hook**: whenever HEAD changes, Emacs checks for reviewed
+   commits that no ref reaches anymore.  It matches each one to the commit
+   on HEAD or a branch with the same author, author date and, to break
+   ties, subject.  Amend and rebase keep all three.
+   `magit-review reanchor` (no arguments) runs the same check for agents
+   and scripts.  If a match is ambiguous, nothing moves; run
+   `magit-review reanchor --from OLD --to NEW` (or `C-u ; R`) instead.
+
+## Reference
+
+### Emacs
+
+Enable `magit-review-mode`, then open any commit (`RET` on a commit,
+`magit-show-commit`) or range diff (`d r` with `A..B`).  The buffer shows
+a `Review:` summary above the diff, and each thread appears below the
+line it is anchored to.
+
+| Key | Command | |
+|-----|---------|---|
+| `;` | `magit-review-dispatch` | Review menu (Transient) |
+| `; ;` | `magit-review-comment` | Comment on the region, line, hunk (on its `@@` heading), file (on its heading) or commit (anywhere else) |
+| `; f` / `; c` | `magit-review-comment-file` / `-commit` | Comment on the file or on the whole commit/range |
+| `; r` | `magit-review-reply` | Reply to the thread at point |
+| `; x` | `magit-review-toggle-resolved` | Resolve or reopen |
+| `; e` / `; k` | `magit-review-edit` / `magit-review-delete` | Edit or delete a comment or a whole thread |
+| `; TAB` | `magit-review-toggle-thread` | Expand or collapse a thread (resolved threads start collapsed) |
+| `; t` | `magit-review-toggle-display` | Hide or show all threads (hidden threads show as `[N threads]`) |
+| `}` / `{` | `magit-review-next-thread` / `-previous-thread` | Jump between commented lines |
+| `; l` | `magit-review-list` | List open threads in the repo (`RET` visits, `x` resolves, `a` shows resolved too) |
+| `; R` | `magit-review-reanchor` | Carry threads of rewritten commits forward now (`C-u` asks for the old and new commit) |
+| `; H` | `magit-review-install-hook` | Install the post-rewrite hook |
+
+Point is "on" a thread when it is on any line the thread covers.  If
+several threads are there, you're asked which one you mean.  Any line kind
+can be commented on: added, removed or context.  A region may span removed
+and added lines, and then it anchors to both sides.
+
+Comments are written in a separate buffer: Markdown mode if it's
+available, otherwise text mode.  Press `C-c C-c` to submit and `C-c C-k`
+to cancel.
+
+Log and status buffers show `●N` after each commit that has N open
+threads, and `✓` once all of its threads are resolved.
+
+### Options
+
+Customize them with `M-x customize-group RET magit-review`.
+
+- `magit-review-author`: your name for comments (defaults to git's
+  `user.name`).
+- `magit-review-show-resolved`: how resolved threads show in diff
+  buffers: `collapsed` (default), `t` or `nil`.
+- `magit-review-indent`: columns to indent inline threads (default 2).
+- `magit-review-log-counts`: whether log and status buffers show badges
+  (default `t`).
+- `magit-review-auto-reanchor`: whether to detect amended and rebased
+  commits when HEAD changes and carry their threads forward, for
+  repositories without the hook (default `t`).
+- `magit-review-poll-interval`: seconds between checks for changes by
+  other processes; `nil` disables live refresh (default 1).
+- `magit-review-edit-major-mode`: major mode for the compose buffer
+  (default: `markdown-mode` if available, else `text-mode`).
+- `magit-review-cli-program`: the CLI that installed hooks run (default:
+  `bin/magit-review` next to the package).
+- `magit-review-git-executable`: the git program (default `"git"`).
+- `magit-review-lock-timeout`: seconds to wait for the store lock
+  (default 10).
+- `magit-review-lock-stale-seconds`: age after which a leftover lock is
+  treated as stale (default 60).
+
+### CLI
+
+Run `magit-review help` for the built-in summary.
+
+```
+magit-review [-C DIR] [--json] COMMAND [ARGS]
+
+list                         reviews with open/resolved/outdated counts
+threads [TARGET] [--status open|resolved|all] [--all]
+show THREAD [--context N]    thread plus surrounding diff (or file) context
+diff [TARGET]                numbered diff with threads inline
+comment TARGET [--file PATH [--line N | --lines A-B] [--old]] BODY
+reply THREAD BODY            resolve THREAD [BODY]     reopen THREAD [BODY]
+edit COMMENT BODY            delete THREAD|COMMENT
+reanchor [--from OLD --to NEW | --stdin]
+install-hook [--force]       uninstall-hook            path
+BODY: -m TEXT | --body-file FILE | --stdin
+```
+
+- `TARGET` is a commit (`HEAD`, `abc123`) or a range (`A..B`, `A...B`).
+  A one-commit range such as `X^..X` is the same review as `X`.
+- Thread and comment ids can be shortened to any unique prefix of at least
+  4 characters.
+- The author comes from `--author`, then `$MAGIT_REVIEW_AUTHOR`, then
+  `git config user.name`.  Agents should always pass `--author`.
+- Line numbers refer to the new side (the tip) by default.  Use `--old`
+  for removed lines.  `magit-review diff` prints both columns, so agents
+  don't have to count lines.
+- With `--json`, every command prints JSON.  Exit codes: `0` ok, `1`
+  error, `2` usage error.
+
+### Store layout
+
+Each worktree keeps its threads in `<worktree>/.review/`:
+
+```
+<repo>/.review/
+  README.md                         format notes for anyone who finds the folder
+  <commit-sha>.json                 threads on one commit
+  <base-sha>..<tip-sha>.json        threads on a range
+  .lock/                            exists only while a write is in progress
+```
+
+### Store format (v1)
+
+```jsonc
+{
+  "version": 1,
+  "target": {
+    "type": "commit",            // or "range"
+    "tip": "<sha>",
+    "base": "<sha>",             // the first parent for commits (null for a root commit)
+    "subject": "Fix parser"
+  },
+  "threads": [
+    {
+      "id": "3f9a1c2e",
+      "status": "open",          // "open" | "resolved"
+      "outdated": false,         // true once the anchored lines changed in a rewrite
+      "anchor": {
+        "kind": "line",          // "line" | "file" | "commit"
+        "path": "src/parser.el", // path at the tip
+        "old_path": "src/parser.el", // path at the base (differs after renames)
+        "old": {"start": 41, "end": 41},  // base-side lines, or null
+        "new": {"start": 41, "end": 42}   // tip-side lines, or null
+      },
+      "snippet": ["-    (when tok", "+    (when-let* ((tok tok)"],
+      "created_at": "2026-12-07T14:03:22Z",
+      "updated_at": "2026-12-07T15:10:02Z",
+      "resolved_by": null, "resolved_at": null,
+      "comments": [
+        {"id": "a1b2c3d4", "author": "Kali", "body": "markdown…",
+         "created_at": "…", "edited_at": null}
+      ],
+      "history": [
+        {"event": "reanchored", "from": "<old sha>", "to": "<new sha>",
+         "at": "…", "outdated": false}
+      ]
+    }
+  ],
+  "updated_at": "…"
+}
+```
+
+A line anchor has an `old` range, a `new` range, or both:
+
+- an added line has only `new`
+- a removed line has only `old`
+- a context line, or a region that crosses sides, has both
+
+### Limits
+
+- **Uncommitted changes can't be reviewed.**  Staged and unstaged diffs
+  have no stable identity, so threads only render in commit and
+  commit-range buffers.
+- **Merge commits** support commit- and file-level threads.  Magit shows
+  their combined diff, which has no single old side, so line threads
+  aren't available.
+- **A thread on a line outside the visible diff** is listed under its
+  file's heading with its line number.  This happens when an agent
+  anchors to unchanged code, or when a rewrite moved the line out of
+  the hunk.  A thread on a file that isn't shown at all (for example
+  under a file filter) goes above the diff.
+- **Terminal frames** show no fringe markers.  Threads render normally.
+
+## License
+
+Contributions are accepted under the Apache License 2.0; see
+[LICENSE](LICENSE).
