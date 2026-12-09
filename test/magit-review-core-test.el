@@ -681,5 +681,26 @@
                                              (buffer-string))))
    (should (equal (magit-review-test-git "status" "--porcelain") ""))))
 
+(ert-deftest magit-review-cli-ranges-across-sides ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" (magit-review-test-lines "one" "two" "three"))
+   (magit-review-test-commit "change" "a.txt" (magit-review-test-lines "one" "TWO" "three"))
+   (cl-flet ((anchor (spec &rest more)
+               (plist-get (apply #'magit-review-test-cli-json "comment" "HEAD" "--file" "a.txt"
+                                 "--lines" spec "-m" "x" more)
+                          :anchor)))
+     ;; From the removed line to the added line that replaced it.
+     (let ((a (anchor "old:2-new:2")))
+       (should (equal (plist-get a :old) '(:start 2 :end 2)))
+       (should (equal (plist-get a :new) '(:start 2 :end 2))))
+     ;; An unprefixed endpoint uses the default side (new, or --old).
+     (should (equal (plist-get (anchor "old:2-3") :new) '(:start 2 :end 3)))
+     (should (equal (plist-get (anchor "2-3" "--old") :old) '(:start 2 :end 3)))
+     ;; Backwards across sides is rejected, and so is a bad spec.
+     (should (= 1 (car (magit-review-test-cli "comment" "HEAD" "--file" "a.txt"
+                                              "--lines" "new:2-old:2" "-m" "x"))))
+     (should (= 2 (car (magit-review-test-cli "comment" "HEAD" "--file" "a.txt"
+                                              "--lines" "mid:2" "-m" "x")))))))
+
 (provide 'magit-review-core-test)
 ;;; magit-review-core-test.el ends here

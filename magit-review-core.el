@@ -830,22 +830,30 @@ LINES is a contiguous run of parsed diff line plists."
                   anchor (plist-get l :kind) (plist-get l :old) (plist-get l :new)))
      (magit-review-diff-file-lines file))))
 
-(defun magit-review-make-line-anchor (root target path start &optional end side)
-  "Build a line anchor in ROOT's TARGET for PATH lines START..END on SIDE.
-SIDE is `new' (default, the tip) or `old' (the base).  The anchor
-covers the contiguous run of diff lines between START and END, so a
-region spanning removed and added lines anchors both sides.  Lines
-outside the diff are anchored on SIDE only.  Return (ANCHOR . SNIPPET)."
+(defun magit-review-make-line-anchor (root target path start &optional end side end-side)
+  "Build a line anchor in ROOT's TARGET for PATH lines START..END.
+START is on SIDE, END on END-SIDE (default SIDE); each is `new'
+\(default, the tip) or `old' (the base).  The anchor covers the
+contiguous run of diff lines from START to END, so a region spanning
+removed and added lines anchors both sides; with different sides, e.g.
+from a removed line to an added one, both lines must be in the diff.
+Lines outside the diff are anchored on SIDE only.  Return
+\(ANCHOR . SNIPPET)."
   (let* ((end (or end start))
          (side (or side 'new))
+         (end-side (or end-side side))
          (key (if (eq side 'old) :old :new))
+         (end-key (if (eq end-side 'old) :old :new))
          (files (magit-review-target-diff root target))
          (file (magit-review-diff-file files path))
          (lines (and file (magit-review-diff-file-lines file)))
          (first (cl-position-if (lambda (l) (eql (plist-get l key) start)) lines))
-         (last (cl-position-if (lambda (l) (eql (plist-get l key) end)) lines :from-end t)))
-    (when (or (< start 1) (> start end))
+         (last (cl-position-if (lambda (l) (eql (plist-get l end-key) end)) lines :from-end t)))
+    (when (or (< start 1) (< end 1) (and (eq side end-side) (> start end)))
       (magit-review--error "Invalid line range %d-%d" start end))
+    (unless (or (eq side end-side) (and first last (<= first last)))
+      (magit-review--error "%s:%d to %s:%d is not a run of lines in the diff of %s"
+                           side start end-side end path))
     (if (and first last (<= first last))
         (let ((run (cl-subseq lines first (1+ last))))
           (cons (magit-review-anchor-from-lines (plist-get file :path)

@@ -59,8 +59,10 @@ Reading:
 Writing (author: --author, else $MAGIT_REVIEW_AUTHOR, else git user.name):
   comment TARGET [--file PATH [--line N | --lines A-B] [--old]] BODY-OPT
                                New thread on a line/region (new side by
-                               default; --old for removed lines), a file
-                               (--file only) or the whole commit (no --file)
+                               default; --old for removed lines; prefix
+                               an endpoint to pick its side, as in
+                               --lines old:12-new:14), a file (--file
+                               only) or the whole commit (no --file)
   reply THREAD BODY-OPT        Reply inline to a thread
   resolve THREAD [BODY-OPT]    Resolve, optionally with a final comment
   reopen THREAD [BODY-OPT]     Reopen, optionally with a comment
@@ -641,30 +643,44 @@ ROOT is the repository, OPTIONS the parsed options."
           (magit-review-cli--print "%s" (magit-review-anchor-label (plist-get th :anchor)))
           (magit-review-cli--print-diff-threads (list th) "  "))))))
 
-(defun magit-review-cli--parse-lines (spec)
-  "Parse \"A-B\" or \"A\" SPEC into (A . B)."
-  (if (string-match "\\`\\([0-9]+\\)\\(?:[-,:]\\([0-9]+\\)\\)?\\'" spec)
-      (let ((a (string-to-number (match-string 1 spec))))
-        (cons a (if (match-string 2 spec) (string-to-number (match-string 2 spec)) a)))
-    (magit-review-cli--usage-error "Bad line spec %s (want N or A-B)" spec)))
+(defun magit-review-cli--parse-lines (spec side)
+  "Parse line SPEC into (START START-SIDE END END-SIDE).
+SPEC is N, A-B, or either endpoint prefixed with old: or new:, as in
+old:12-new:14.  Endpoints without a prefix are on SIDE."
+  (cond
+   ((string-match "\\`\\([0-9]+\\):\\([0-9]+\\)\\'" spec)
+    (list (string-to-number (match-string 1 spec)) side
+          (string-to-number (match-string 2 spec)) side))
+   ((string-match (concat "\\`\\(?:\\(old\\|new\\):\\)?\\([0-9]+\\)"
+                          "\\(?:[-,]\\(?:\\(old\\|new\\):\\)?\\([0-9]+\\)\\)?\\'")
+                  spec)
+    (let* ((s1 (if (match-string 1 spec) (intern (match-string 1 spec)) side))
+           (a (string-to-number (match-string 2 spec)))
+           (s2 (cond ((match-string 3 spec) (intern (match-string 3 spec)))
+                     ((match-string 4 spec) side)
+                     (t s1)))
+           (b (if (match-string 4 spec) (string-to-number (match-string 4 spec)) a)))
+      (list a s1 b s2)))
+   (t (magit-review-cli--usage-error "Bad line spec %s (want N, A-B or old:A-new:B)" spec))))
 
 (defun magit-review-cli--cmd-comment (root positional options)
   "Create a new thread in ROOT from POSITIONAL and OPTIONS."
   (let* ((spec (or (car positional) (magit-review-cli--usage-error "Missing TARGET")))
          (target (magit-review-resolve-target root spec))
          (file (magit-review-cli--opt options "--file"))
-         (lines (cond ((magit-review-cli--opt options "--lines")
-                       (magit-review-cli--parse-lines (magit-review-cli--opt options "--lines")))
-                      ((magit-review-cli--opt options "--line")
-                       (magit-review-cli--parse-lines (magit-review-cli--opt options "--line")))))
          (side (if (magit-review-cli--opt options "--old") 'old 'new))
+         (lines (cond ((magit-review-cli--opt options "--lines")
+                       (magit-review-cli--parse-lines (magit-review-cli--opt options "--lines") side))
+                      ((magit-review-cli--opt options "--line")
+                       (magit-review-cli--parse-lines (magit-review-cli--opt options "--line") side))))
          (body (magit-review-cli--body options))
          (author (magit-review-cli--author root options))
          anchor snippet)
     (cond
      ((and lines (not file)) (magit-review-cli--usage-error "--line needs --file"))
      (lines
-      (let ((res (magit-review-make-line-anchor root target file (car lines) (cdr lines) side)))
+      (let ((res (pcase-let ((`(,a ,s1 ,b ,s2) lines))
+                   (magit-review-make-line-anchor root target file a b s1 s2))))
         (setq anchor (car res) snippet (cdr res))))
      (file
       (let* ((files (magit-review-target-diff root target))

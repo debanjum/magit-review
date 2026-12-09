@@ -358,8 +358,10 @@ BODY: -m TEXT | --body-file FILE | --stdin
 - The author comes from `--author`, then `$MAGIT_REVIEW_AUTHOR`, then
   `git config user.name`.  Agents should always pass `--author`.
 - Line numbers refer to the new side (the tip) by default.  Use `--old`
-  for removed lines.  `magit-review diff` prints both columns, so agents
-  don't have to count lines.
+  for removed lines.  Prefix an endpoint to choose its side, for a range
+  from a removed line to an added one: `--lines old:12-new:14`.
+  `magit-review diff` prints both columns, so agents don't have to count
+  lines.
 - `threads --needs-reply` keeps only threads whose latest comment is by
   someone other than you.  "You" is taken from `--author`, then
   `$MAGIT_REVIEW_AUTHOR`, then `git config user.name`, and names compare
