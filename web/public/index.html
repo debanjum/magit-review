@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14171c">
+  <meta name="color-scheme" content="light dark">
+  <title>magit-review</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon-192.png">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header id="topbar">
+    <a id="back" href="#/" aria-label="Back" hidden>‹</a>
+    <div id="title"><span id="title-main">magit-review</span><span id="title-sub"></span></div>
+    <button id="refresh" class="icon" aria-label="Reload" title="Reload">↻</button>
+  </header>
+  <main id="view" aria-live="polite"></main>
+
+  <!-- Line/range selection bar -->
+  <div id="selbar" hidden>
+    <span id="sel-label"></span>
+    <button id="sel-comment" class="primary">Comment</button>
+    <button id="sel-clear" class="icon" aria-label="Clear selection">✕</button>
+  </div>
+
+  <!-- Thread navigation -->
+  <nav id="nav" hidden>
+    <button id="nav-scope" class="chip" title="Which threads ▲/▼ visit"></button>
+    <button id="nav-prev" class="icon" aria-label="Previous thread">▲</button>
+    <button id="nav-next" class="icon" aria-label="Next thread">▼</button>
+  </nav>
+
+  <div id="toast" role="status" hidden></div>
+
+  <!-- Bottom sheets: composer and action menu.  Never touched by refreshes. -->
+  <div id="backdrop" hidden></div>
+  <section id="composer" class="sheet" hidden aria-modal="true" role="dialog">
+    <div class="sheet-grip"></div>
+    <div id="composer-title"></div>
+    <textarea id="composer-text" rows="5" placeholder="Write a comment (Markdown)…"></textarea>
+    <div id="composer-error" class="error" hidden></div>
+    <div class="sheet-actions">
+      <button id="composer-cancel">Cancel</button>
+      <button id="composer-submit" class="primary">Post</button>
+    </div>
+  </section>
+  <section id="menu" class="sheet" hidden role="dialog"></section>
+
+  <script src="/app.js"></script>
+</body>
+</html>

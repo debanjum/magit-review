@@ -15,6 +15,7 @@ leaves out.
 ```sh
 make compile    # byte-compile with warnings as errors
 make test       # ERT: core, CLI (spawns bin/magit-review), Magit UI in batch
+make test-web   # Bun integration tests for web/
 ```
 
 The Makefile finds Magit and its dependencies in a straight.el build
@@ -42,6 +43,7 @@ Files:
 - `magit-review.el`: the Magit UI, including rendering, commands, the
   compose buffer, log badges, live refresh and the thread list.
 - `test/`: ERT suites for the core, the CLI and the Magit UI.
+- `web/`: the optional web app.  It isn't part of the Emacs package.
 
 ## Architecture
 
@@ -52,6 +54,7 @@ flowchart LR
     ui["Magit UI<br/>magit-review.el"] --> core
     agents["Agents and scripts"] --> cli
     hook["git post-rewrite hook"] --> cli
+    web["Web app<br/>web/server.ts"] --> cli
     cli["magit-review CLI<br/>magit-review-cli.el<br/>in emacs -Q --batch"] --> core
     core["magit-review-core.el<br/>store · locks · anchors · re-anchoring"] --> store[(".review/*.json")]
     core --> git[("git")]
@@ -65,8 +68,10 @@ UI loads it directly.  Every other client goes through the CLI:
 
 Because the UI and the CLI share one implementation, they can't drift
 apart on format, anchoring or locking.  There is no review daemon to
-keep alive: Emacs, agents and git hooks coordinate only through files on
-disk.
+keep alive: Emacs, agents, git hooks and the web app coordinate only
+through files on disk.  The web app is just another CLI client.  It runs
+`magit-review --json` for every review read and write, and plain
+read-only `git` for commit lists.
 
 ### Overlay-only rendering
 

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Example LaunchAgent for the magit-review web app.  Not installed
+  automatically: edit the paths below, then see web/README.md.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.magit-review.web</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/bun</string>
+    <string>/Users/YOU/src/magit-review/web/server.ts</string>
+    <string>--port</string>
+    <string>7317</string>
+    <string>--repo</string>
+    <string>/Users/YOU/src/project</string>
+    <string>--repo</string>
+    <string>/Users/YOU/src/another-project</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- LaunchAgents do not read your shell profile: emacs and git must be on this PATH. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/tmp/magit-review-web.log</string>
+  <key>StandardErrorPath</key>
+  <string>/tmp/magit-review-web.log</string>
+</dict>
+</plist>

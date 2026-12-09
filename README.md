@@ -6,9 +6,10 @@ magit-review brings local, per-commit code review to Magit.  You and your
 coding agents (Claude Code, Codex,
 [Pipali](https://github.com/khoj-ai/pipali), …) leave threaded inline
 comments on commits and commit ranges.  Threads render right inside
-Magit's diff buffers, and they follow your commits through
-`git commit --amend` and `git rebase`.  Everything is plain JSON in a
-hidden `.review/` directory: no hosted service, no account, no daemon.
+Magit's diff buffers and on your phone, and they follow your commits
+through `git commit --amend` and `git rebase`.  Everything is plain JSON
+in a hidden `.review/` directory: no hosted service, no account, no
+daemon.
 
 ![A Magit revision buffer with an open review thread under the changed lines: the reviewer's question and Claude's reply](docs/images/emacs-threads.png)
 
@@ -22,7 +23,7 @@ read, and you end up maintaining code you don't fully understand.
 ```mermaid
 flowchart LR
     agent["🤖 Agent commits"] --> review
-    review["👀 You review each commit<br/>in Magit"]
+    review["👀 You review each commit<br/>in Magit or on your phone"]
     review -- "inline threads" --> fix["🤖 Agent replies,<br/>amends or rebases"]
     fix -- "threads follow the<br/>rewritten commits" --> review
     review -- "history reads cleanly" --> push["🚀 git push"]
@@ -120,6 +121,36 @@ the magit-review CLI.
   `magit-review comment <rev> --file <path> --line <n> --author <your-name> -m "..."`.
 - Use `--json` when parsing output.  Don't edit `.review/*.json` by hand.
 ```
+
+## Review from your phone
+
+Your agents keep working when you step away from your desk, and so can
+your review.  The phone-first web app in [`web/`](web/) lets you read
+each commit's diff, comment on lines and ranges, read your agents'
+replies and resolve threads from your phone, over
+[Tailscale](https://tailscale.com).  It runs on your own machine and
+does every review read and write through the `magit-review` CLI, so
+Emacs, your agents and your phone share one store.  When an agent
+replies, the open page updates within a second.
+
+<p align="center">
+  <img src="docs/images/web-phone.png" width="320" alt="The web app on a phone: a commit's diff with an open thread, the reviewer's question, Claude's reply, and Reply and Resolve buttons">
+</p>
+
+From a clone of this repository (straight.el keeps one in
+`~/.emacs.d/straight/repos/magit-review`), with [Bun](https://bun.sh) 1.1
+or newer:
+
+```sh
+bun web/server.ts --repo ~/src/project   # http://127.0.0.1:7317
+tailscale serve --bg 7317                # https://<machine>.<tailnet>.ts.net
+```
+
+Open the `https://…ts.net` address on your phone and add it to your home
+screen.  There's no login, so keep the server on localhost and reach it
+only through your tailnet: `tailscale serve`, never `funnel`.
+[web/README.md](web/README.md) covers configuration, security, the
+home-screen install and keeping the server running.
 
 ## Learn more
 

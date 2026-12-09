@@ -11,7 +11,7 @@ BATCH = $(EMACS) -Q --batch $(MAGIT_LOAD_PATH) -L . -L test
 
 ELS = $(wildcard magit-review*.el)
 
-.PHONY: all compile test test-core test-ui clean
+.PHONY: all compile test test-core test-ui test-web clean
 
 all: compile test
 
@@ -28,6 +28,9 @@ test-ui:
 
 test:
 	$(BATCH) $(foreach t,$(TESTS),-l $(t)) -f ert-run-tests-batch-and-exit
+
+test-web:
+	bun test web/test
 
 clean:
 	rm -f *.elc test/*.elc
