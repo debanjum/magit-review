@@ -656,5 +656,52 @@
          (should (looking-at "\\+TWO"))
          (should (equal (plist-get magit-review--target :tip) commit)))))))
 
+(ert-deftest magit-review-ui-external-store-from-emacs-option ()
+  (let ((base (file-name-as-directory (make-temp-file "mr-ext" t))))
+    (unwind-protect
+        (magit-review-test-with-magit
+         (let ((process-environment (copy-sequence process-environment))
+               (magit-review-store-directory base)
+               (commit (magit-review-test--setup)))
+           (magit-review-clear-store-cache)
+           ;; Re-enable so the option is exported to child processes.
+           (magit-review-mode 1)
+           (should (equal (getenv "MAGIT_REVIEW_DEFAULT_DIR") base))
+           ;; The CLI, started by Emacs, resolves the same external store.
+           (let ((store (plist-get (magit-review-test-cli-json "path") :path)))
+             (should (string-prefix-p base store))
+             (should (equal store (magit-review-store-dir default-directory)))
+             (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt"
+                                             :old nil :new (:start 2 :end 2))
+                                     "external thread")
+             (should (file-exists-p (expand-file-name (concat commit ".json") store)))
+             (should-not (file-exists-p (expand-file-name ".review" default-directory)))
+             ;; Rendering, live refresh and badges use it.
+             (magit-log-setup-buffer (list "main") nil nil)
+             (with-current-buffer (magit-get-mode-buffer 'magit-log-mode)
+               (should (equal (cdr (car (magit-review-test--after-strings))) " ●1")))
+             (with-current-buffer (magit-review-test--show "HEAD")
+               (should (string-match-p "external thread" (cdr (car (magit-review-test--after-strings)))))
+               (magit-review-test-cli-ok "reply" (plist-get (car (magit-review-test-threads)) :id)
+                                         "--author" "Agent" "-m" "agent reply")
+               (set-file-times store (time-add nil 5))
+               (magit-review--poll)
+               (should (string-match-p "agent reply" (cdr (car (magit-review-test--after-strings))))))
+             ;; A hook installed from Emacs records the option, and an amend run
+             ;; by Magit carries the thread forward inside the external store.
+             (let ((magit-review-cli-program magit-review-test-cli))
+               (magit-review-install-hook))
+             (should (string-match-p "--store-dir"
+                                     (with-temp-buffer
+                                       (insert-file-contents (magit-review--hook-file default-directory))
+                                       (buffer-string))))
+             (magit-review-test-write "a.txt" (magit-review-test-lines "zero" "one" "TWO" "three" "four"
+                                                                       "five" "six" "seven"))
+             (magit-call-git "commit" "-q" "-a" "--amend" "--no-edit")
+             (let ((new (magit-rev-parse "HEAD")))
+               (should (file-exists-p (expand-file-name (concat new ".json") store)))
+               (should-not (file-exists-p (expand-file-name (concat commit ".json") store)))))))
+      (delete-directory base t))))
+
 (provide 'magit-review-ui-test)
 ;;; magit-review-ui-test.el ends here

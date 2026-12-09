@@ -126,7 +126,8 @@ the magit-review CLI.
 [CONTRIBUTING.md](CONTRIBUTING.md) explains how magit-review works and why
 (the `.review/` store, overlay-only rendering, the shared daemonless
 core, locking and re-anchoring) and holds the full reference: every key,
-CLI command and JSON shape, the file format and every option.
+CLI command and JSON shape, where stores live, the file format and every
+option.
 
 ## License
 

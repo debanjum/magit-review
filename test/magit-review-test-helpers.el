@@ -27,7 +27,7 @@
                 (concat "GIT_CONFIG_GLOBAL=" null-device)
                 "GIT_AUTHOR_NAME=Tester" "GIT_AUTHOR_EMAIL=tester@example.com"
                 "GIT_COMMITTER_NAME=Tester" "GIT_COMMITTER_EMAIL=tester@example.com"
-                "MAGIT_REVIEW_AUTHOR=")
+                "MAGIT_REVIEW_AUTHOR=" "MAGIT_REVIEW_DIR=" "MAGIT_REVIEW_DEFAULT_DIR=")
           process-environment))
 
 (defmacro magit-review-test-with-repo (&rest body)

@@ -819,6 +819,26 @@ Values are entries (KEY . COUNTS).  COUNTS is
           (error (message "magit-review: re-anchoring failed: %s"
                           (error-message-string err))))))))
 
+(defvar magit-review--exported-default nil
+  "Value of $MAGIT_REVIEW_DEFAULT_DIR set by `magit-review--export-store-default'.")
+
+(defun magit-review--export-store-default ()
+  "Pass `magit-review-store-directory' to processes started by Emacs.
+Git hooks run by Magit, and agents started inside Emacs, then resolve
+the same store as Emacs even though they cannot read the option."
+  (let* ((v magit-review-store-directory)
+         (value (cond ((null v) nil)
+                      ((magit-review--in-repo-setting-p v) "in-repo")
+                      (t (expand-file-name v)))))
+    (cond
+     (value
+      (setenv "MAGIT_REVIEW_DEFAULT_DIR" value)
+      (setq magit-review--exported-default value))
+     ((and magit-review--exported-default
+           (equal (getenv "MAGIT_REVIEW_DEFAULT_DIR") magit-review--exported-default))
+      (setenv "MAGIT_REVIEW_DEFAULT_DIR" nil)
+      (setq magit-review--exported-default nil)))))
+
 (defun magit-review--refresh-buffer ()
   "Update review state of the current Magit buffer after a refresh.
 Errors are reported but never propagate, so a broken review file or
@@ -830,6 +850,9 @@ git failure cannot break Magit's own refresh."
         (progn
           (setq magit-review--root (magit-toplevel))
           (when magit-review--root
+            ;; Pick up changed git config or options on every refresh.
+            (magit-review--export-store-default)
+            (magit-review-clear-store-cache magit-review--root)
             (magit-review--maybe-reanchor magit-review--root)
             (cond
              ((derived-mode-p 'magit-revision-mode 'magit-diff-mode)
@@ -915,6 +938,7 @@ buffers, and open thread counts on commits in log and status buffers."
     (setq magit-review--timer nil))
   (if magit-review-mode
       (progn
+        (magit-review--export-store-default)
         (add-hook 'magit-refresh-buffer-hook #'magit-review--refresh-buffer)
         (when magit-review-poll-interval
           (setq magit-review--timer
@@ -1454,9 +1478,28 @@ With prefix argument FORCE, append to an existing foreign hook."
   (let ((root (or (magit-toplevel) (user-error "Not in a git repository"))))
     (unless (and magit-review-cli-program (file-executable-p magit-review-cli-program))
       (user-error "Set `magit-review-cli-program' to the bin/magit-review script"))
-    (message "Installed %s"
-             (magit-review-hook-install root magit-review-cli-program
-                                        (magit-review--emacs-program) force))))
+    (magit-review--export-store-default)
+    (let ((file (magit-review-hook-install root magit-review-cli-program
+                                           (magit-review--emacs-program) force))
+          (recorded (magit-review-hook-store-setting root)))
+      (message "Installed %s%s" file
+               (if recorded
+                   (format " (with --store-dir %s from %s; reinstall if that changes)"
+                           recorded (plist-get (magit-review-store-location root) :source))
+                 "")))))
+
+;;;###autoload
+(defun magit-review-store-info ()
+  "Show where this repository's review store lives and why."
+  (interactive)
+  (let* ((root (or (magit-toplevel) (user-error "Not in a git repository")))
+         (_ (magit-review-clear-store-cache root))
+         (loc (magit-review-store-location root)))
+    (message "Review store: %s  (from %s%s)%s"
+             (abbreviate-file-name (plist-get loc :dir))
+             (plist-get loc :source)
+             (if (plist-get loc :external) ", outside the worktree" ", inside the worktree")
+             (if (file-directory-p (plist-get loc :dir)) "" "; not created yet"))))
 
 (defun magit-review-uninstall-hook ()
   "Remove the magit-review post-rewrite hook."
@@ -1789,7 +1832,8 @@ completion.  In a thread buffer, a link at point is opened directly."
     ("l" "List threads" magit-review-list)]
    ["Rewrites"
     ("R" "Re-anchor rewritten" magit-review-reanchor)
-    ("H" "Install git hook" magit-review-install-hook)]])
+    ("H" "Install git hook" magit-review-install-hook)
+    ("i" "Store location" magit-review-store-info)]])
 
 ;;;; Keys and reloading
 
@@ -1843,6 +1887,7 @@ all open Magit and thread buffers with the new code."
 (defun magit-review--after-load ()
   "Drop cached state and re-render open buffers after (re)loading."
   (clrhash magit-review--count-cache)
+  (magit-review-clear-store-cache)
   (setq magit-review--pending-jump nil)
   (when (bound-and-true-p magit-review-mode)
     ;; Restart the timer and re-add the hook so both use this file's code.

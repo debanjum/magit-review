@@ -7,7 +7,8 @@ leaves out.
 - [Development](#development)
 - [Architecture](#architecture)
 - [Reference](#reference): [Emacs](#emacs), [options](#options),
-  [CLI](#cli) and [store format](#store-format-v1)
+  [CLI](#cli), [store location](#store-location) and
+  [store format](#store-format-v1)
 
 ## Development
 
@@ -113,6 +114,10 @@ The trade-offs:
 - **Each linked worktree has its own `.review/`.**  This matches the
   single-checkout workflow.
 
+If either of these is a problem, or an agent's sandbox may only write to
+a specific directory outside your repositories, keep stores outside
+instead; see [Store location](#store-location).
+
 ### Locking and concurrency
 
 Every write is a read-modify-write under a repository-wide lock: a
@@ -191,6 +196,7 @@ line it is anchored to.
 | `}` / `{` | `magit-review-next-thread` / `-previous-thread` | Next or previous thread in the current scope, continuing into adjacent reviewed commits (see below) |
 | `; s` | `magit-review-cycle-navigation-scope` | Cycle the navigation scope: `all` → `open` → `needs my reply` |
 | `; l` | `magit-review-list` | List open threads in the repo (`RET` visits, `x` resolves, `a` shows resolved too, `r` shows only threads awaiting your reply) |
+| `; i` | `magit-review-store-info` | Show where this repository's review store lives and which setting chose it |
 | `; R` | `magit-review-reanchor` | Carry threads of rewritten commits forward now (`C-u` asks for the old and new commit) |
 | `; H` | `magit-review-install-hook` | Install the post-rewrite hook |
 
@@ -301,6 +307,9 @@ Customize them with `M-x customize-group RET magit-review`.
   buffers: `collapsed` (default), `t` or `nil`.
 - `magit-review-navigation-scope`: which threads `}` and `{` visit:
   `all` (default), `open` or `needs-reply`.
+- `magit-review-store-directory`: `nil` (default; defers to git config,
+  then `in-repo`), `in-repo`, or a base directory for external stores
+  (see [Store location](#store-location)).
 - `magit-review-wrap-width`: `window` (default) fits comments to the
   window, an integer N caps rows at N columns, and `nil` disables
   wrapping.
@@ -327,7 +336,7 @@ Customize them with `M-x customize-group RET magit-review`.
 Run `magit-review help` for the built-in summary.
 
 ```
-magit-review [-C DIR] [--json] COMMAND [ARGS]
+magit-review [-C DIR] [--json] [--store-dir DIR] COMMAND [ARGS]
 
 list                         reviews with open/resolved/outdated counts
 threads [TARGET] [--status open|resolved|all] [--all] [--needs-reply]
@@ -381,15 +390,108 @@ BODY: -m TEXT | --body-file FILE | --stdin
 
 ### Store layout
 
-Each worktree keeps its threads in `<worktree>/.review/`:
+By default each worktree keeps its threads in `<worktree>/.review/`.
+[Store location](#store-location) moves them elsewhere.
 
 ```
-<repo>/.review/
+<store>/
   README.md                         format notes for anyone who finds the folder
   <commit-sha>.json                 threads on one commit
   <base-sha>..<tip-sha>.json        threads on a range
   .lock/                            exists only while a write is in progress
 ```
+
+### Store location
+
+The location is either `in-repo` (the default `.review/` described above)
+or a **base directory**, given as an absolute or `~/` path.  Under a base
+directory, each repository gets its own subdirectory:
+
+```
+~/.emacs.d/magit-review/
+  magit-review-3f2a9c1b0e/      <name>-<hash>, one per repository
+  proj-81c0d24a77/
+  proj-5e19b3f0c2/              a different repository also named "proj"
+```
+
+- The name comes from the repository's directory, so the folder is easy
+  to recognise.
+- The hash is of the repository's absolute git directory (after
+  resolving symlinks).  Two repositories with the same name never
+  collide, and every linked worktree of a repository shares its store.
+  Threads are per commit, and commits are shared across worktrees.
+- Each store's `README.md` records which repository it belongs to.
+- `.git/info/exclude` is only touched when the store is inside the
+  worktree.
+
+These settings choose the location, highest precedence first:
+
+| Setting | Seen by | Typical use |
+|---------|---------|-------------|
+| `--store-dir DIR` | that CLI call | one-off overrides, scripts |
+| `$MAGIT_REVIEW_DIR` | any process with it in its environment | an agent sandbox that may only write to one path |
+| git config `magit-review.dir` | Emacs, the CLI, git hooks | **recommended**; repo-local config beats global, as usual in git |
+| `magit-review-store-directory` (Emacs option) | Emacs, and processes Emacs starts | Emacs-only setups |
+| `$MAGIT_REVIEW_DEFAULT_DIR` | processes started by Emacs | set by Emacs from the option above, not by hand |
+| default | | `in-repo` |
+
+Prefer git config.  It's the one setting Emacs, `emacs -Q --batch` (the
+CLI) and git hooks all read, so nothing can drift:
+
+```sh
+git config --global magit-review.dir ~/.emacs.d/magit-review   # all repos
+git config magit-review.dir in-repo                            # but keep this one in-repo
+git config magit-review.dir ~/agent-sandbox/reviews            # or this one elsewhere
+magit-review path                    # where this repo's store is
+magit-review --json path             # ...and which setting decided it
+```
+
+`M-x magit-review-store-info` (`; i`) shows the same in Emacs.
+
+**The Emacs option alone can drift.**  The CLI runs `emacs -Q` and never
+reads your `init.el`, so it can't see `magit-review-store-directory`.  To
+cover most cases, Emacs exports the option as `$MAGIT_REVIEW_DEFAULT_DIR`
+to every process it starts: git hooks run by Magit, and agents launched
+inside Emacs (vterm, agent-shell, …).  Agents and git commands started
+from another terminal don't get it, so use git config if you work that
+way.
+
+**The hook.**  `install-hook` (or `; H`) checks where the location came
+from.  If git config or the default decided it, the hook reads git
+config itself whenever it runs.  If `--store-dir`, `$MAGIT_REVIEW_DIR` or
+the Emacs option decided it, the hook may run without that setting, so
+the location is written into the hook as `--store-dir`.  In that case,
+re-run `install-hook` after changing the location.
+
+**Trade-offs of external stores:**
+
+- They survive `git clean -x`.
+- They're shared by all linked worktrees.
+- They can live in a directory an agent sandbox is allowed to write to.
+- But they are no longer next to the code: `ls .review` won't find
+  them.  Use `magit-review path` instead.
+- If you move or rename a repository, its git directory changes, so it
+  gets a new, empty store.  Move the old one over as described below.
+
+#### Moving a store
+
+Find the old location before changing the setting, then copy the review
+files across while nothing is writing:
+
+```sh
+old=$(magit-review path)                              # current store
+git config --global magit-review.dir ~/.emacs.d/magit-review
+new=$(magit-review path)                              # new store
+mkdir -p "$new" && cp -p "$old"/*.json "$new"/ && rm -r "$old"
+```
+
+The JSON files are self-contained, and the store's README is recreated
+on the next write.  When moving out of the worktree, the old
+`/.review/` line in `.git/info/exclude` is harmless; delete it if you
+like.  To move back, do the same in reverse.  To carry a store over
+after moving a repository, use `magit-review --store-dir <base> path`
+from the new location to find the destination.  The old store is the
+`<name>-<hash>` directory whose README names the old path.
 
 ### Store format (v1)
 

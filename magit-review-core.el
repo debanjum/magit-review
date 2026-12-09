@@ -174,25 +174,128 @@ Return (EXIT-CODE STDOUT STDERR)."
       (when (eq exit 0)
         (vconcat (split-string (string-remove-suffix "\n" out) "\n"))))))
 
-;;;; Store
+;;;; Store location
+
+(defcustom magit-review-store-directory nil
+  "Where Emacs keeps review stores when nothing more specific is set.
+nil defers to git config `magit-review.dir' and then to the default,
+`in-repo' (a `.review/' directory in each worktree).  A directory
+\(absolute or ~/) is a base under which each repository gets its own
+subdirectory.
+
+The CLI and git hooks cannot read this option, so prefer the git config
+key, which every tool sees.  Emacs passes this value to the processes
+it starts (including git hooks run by Magit) as $MAGIT_REVIEW_DEFAULT_DIR.
+Precedence, highest first: the CLI's --store-dir, $MAGIT_REVIEW_DIR,
+git config magit-review.dir, this option, $MAGIT_REVIEW_DEFAULT_DIR."
+  :type '(choice (const :tag "Default (git config, else in-repo)" nil)
+                 (const :tag "Inside each worktree (.review/)" in-repo)
+                 (directory :tag "Base directory for external stores")))
+
+(defvar magit-review-store-override nil
+  "Store location overriding all configuration (the CLI's --store-dir).")
+
+(defvar magit-review--store-cache (make-hash-table :test #'equal)
+  "Resolved store locations by repository toplevel.")
+
+(defun magit-review-clear-store-cache (&optional root)
+  "Forget resolved store locations, for ROOT or all repositories."
+  (if root
+      (remhash (file-name-as-directory (expand-file-name root)) magit-review--store-cache)
+    (clrhash magit-review--store-cache)))
+
+(defun magit-review--nonempty-env (name)
+  "Return environment variable NAME unless unset or empty."
+  (let ((v (getenv name)))
+    (and v (not (string-empty-p (string-trim v))) (string-trim v))))
+
+(defun magit-review--store-setting (root)
+  "Return (VALUE . SOURCE) of the configured store location for ROOT."
+  (let (v)
+    (cond
+     (magit-review-store-override (cons magit-review-store-override "--store-dir"))
+     ((setq v (magit-review--nonempty-env "MAGIT_REVIEW_DIR")) (cons v "$MAGIT_REVIEW_DIR"))
+     ((setq v (magit-review--git-string root "config" "--get" "--type=path" "magit-review.dir"))
+      (cons v "git config magit-review.dir"))
+     ((setq v magit-review-store-directory) (cons v "magit-review-store-directory"))
+     ((setq v (magit-review--nonempty-env "MAGIT_REVIEW_DEFAULT_DIR"))
+      (cons v "$MAGIT_REVIEW_DEFAULT_DIR"))
+     (t (cons 'in-repo "default")))))
+
+(defun magit-review--in-repo-setting-p (value)
+  "Return non-nil if VALUE selects the in-repo store."
+  (or (eq value 'in-repo)
+      (and (stringp value) (string-equal-ignore-case (string-trim value) "in-repo"))))
+
+(defun magit-review--repo-identity (root)
+  "Return (NAME . GIT-DIR) identifying ROOT's repository.
+GIT-DIR is the true name of the common git directory, shared by all
+linked worktrees; NAME is a readable name derived from it."
+  (let* ((common (or (magit-review--git-string root "rev-parse" "--path-format=absolute"
+                                               "--git-common-dir")
+                     (magit-review--error "Cannot find the git directory of %s" root)))
+         (git-dir (directory-file-name (file-truename (expand-file-name common root))))
+         (base (file-name-nondirectory git-dir))
+         (name (if (equal base ".git")
+                   (file-name-nondirectory (directory-file-name (file-name-directory git-dir)))
+                 (string-remove-suffix ".git" base))))
+    (cons (replace-regexp-in-string "[^[:alnum:]._-]+" "_" (if (string-empty-p name) "repo" name))
+          git-dir)))
+
+(defun magit-review-store-location (root)
+  "Return where ROOT's review store lives, as a plist.
+Keys: :dir (the store directory), :source (which setting decided it),
+:setting (its value), :external (non-nil outside the worktree), :base
+\(the base directory for external stores) and :git-dir."
+  (let ((key (file-name-as-directory (expand-file-name root))))
+    (or (and (not magit-review-store-override) (gethash key magit-review--store-cache))
+        (let* ((setting (magit-review--store-setting key))
+               (value (car setting))
+               (loc
+                (if (magit-review--in-repo-setting-p value)
+                    (list :dir (file-name-as-directory
+                                (expand-file-name magit-review-directory-name key))
+                          :source (cdr setting) :setting "in-repo" :external nil)
+                  (let ((base (expand-file-name (substitute-in-file-name value))))
+                    (unless (file-name-absolute-p (substitute-in-file-name value))
+                      (magit-review--error
+                       "Store location %S from %s must be `in-repo' or an absolute or ~/ path"
+                       value (cdr setting)))
+                    (pcase-let ((`(,name . ,git-dir) (magit-review--repo-identity key)))
+                      (let ((dir (file-name-as-directory
+                                  (expand-file-name
+                                   (format "%s-%s" name (substring (secure-hash 'sha1 git-dir) 0 10))
+                                   base))))
+                        (list :dir dir :source (cdr setting) :setting value
+                              :external (not (file-in-directory-p (file-truename dir)
+                                                                  (file-truename key)))
+                              :base (file-name-as-directory base) :git-dir git-dir)))))))
+          (unless magit-review-store-override
+            (puthash key loc magit-review--store-cache))
+          loc))))
 
 (defun magit-review-store-dir (root)
   "Return the review store directory for ROOT."
-  (file-name-as-directory
-   (expand-file-name magit-review-directory-name root)))
+  (plist-get (magit-review-store-location root) :dir))
+
+;;;; Store
 
 (defun magit-review--key-file (root key)
   "Return the JSON file for review KEY in ROOT."
   (expand-file-name (concat key ".json") (magit-review-store-dir root)))
 
-(defconst magit-review--store-readme
-  "# magit-review store
-
-This directory holds local code review threads created by magit-review
-(Emacs/Magit) and by agents through the `magit-review` CLI.  It is
-hidden from git via .git/info/exclude and is never committed.
-
-- `<commit-sha>.json`        threads on a single commit
+(defun magit-review--store-readme (root)
+  "Return the README written into ROOT's review store."
+  (let ((loc (magit-review-store-location root)))
+    (concat
+     "# magit-review store\n\n"
+     "This directory holds local code review threads created by magit-review\n"
+     "(Emacs/Magit) and by agents through the `magit-review` CLI.\n\n"
+     (if (plist-get loc :external)
+         (format "Repository: %s\nGit directory: %s\n\n"
+                 (directory-file-name root) (plist-get loc :git-dir))
+       "It is hidden from git via .git/info/exclude and is never committed.\n\n")
+     "- `<commit-sha>.json`        threads on a single commit
 - `<base-sha>..<tip-sha>.json` threads on a commit range
 - `.lock/`                   transient lock directory held during writes
 
@@ -209,8 +312,7 @@ Reading the JSON files directly is always safe.  If you must write them
 directly, write a temp file in this directory and rename it over the
 original while holding the `.lock/` directory (mkdir to acquire,
 rmdir to release).
-"
-  "Contents of the README written into each review store.")
+")))
 
 (defun magit-review--info-exclude-file (root)
   "Return the info/exclude file used by ROOT."
@@ -218,35 +320,42 @@ rmdir to release).
    (magit-review--git-string root "rev-parse" "--git-path" "info/exclude")
    root))
 
-(defun magit-review--ensure-excluded (root)
-  "Make sure the store of ROOT is listed in info/exclude."
-  (let ((file (magit-review--info-exclude-file root))
-        (pattern (concat "/" magit-review-directory-name "/")))
-    (unless (and (file-exists-p file)
-                 (with-temp-buffer
-                   (insert-file-contents file)
-                   (re-search-forward
-                    (concat "^" (regexp-quote pattern) "[ \t]*$") nil t)))
-      (make-directory (file-name-directory file) t)
-      (with-temp-buffer
-        (when (file-exists-p file)
-          (insert-file-contents file)
-          (goto-char (point-max))
-          (unless (or (bobp) (eq (char-before) ?\n))
-            (insert "\n")))
-        (insert "# magit-review local review threads\n" pattern "\n")
-        (let ((coding-system-for-write 'utf-8-unix))
-          (write-region (point-min) (point-max) file nil 'silent))))))
+(defun magit-review--ensure-excluded (root dir)
+  "List store DIR in ROOT's info/exclude if it is inside the worktree."
+  ;; Compare true names: the worktree or the configured path may go
+  ;; through symlinks (e.g. /var -> /private/var on macOS).
+  (let ((true-root (file-name-as-directory (file-truename root)))
+        (true-dir (file-name-as-directory (file-truename dir))))
+    (when (file-in-directory-p true-dir true-root)
+      (let ((file (magit-review--info-exclude-file root))
+            (pattern (concat "/" (file-relative-name (directory-file-name true-dir) true-root)
+                             "/")))
+        (unless (and (file-exists-p file)
+                     (with-temp-buffer
+                       (insert-file-contents file)
+                       (re-search-forward
+                        (concat "^" (regexp-quote pattern) "[ \t]*$") nil t)))
+          (make-directory (file-name-directory file) t)
+          (with-temp-buffer
+            (when (file-exists-p file)
+              (insert-file-contents file)
+              (goto-char (point-max))
+              (unless (or (bobp) (eq (char-before) ?\n))
+                (insert "\n")))
+            (insert "# magit-review local review threads\n" pattern "\n")
+            (let ((coding-system-for-write 'utf-8-unix))
+              (write-region (point-min) (point-max) file nil 'silent))))))))
 
 (defun magit-review-ensure-store (root)
-  "Create the review store for ROOT if needed and return its directory."
+  "Create the review store for ROOT if needed and return its directory.
+Only a store inside the worktree is added to .git/info/exclude."
   (let ((dir (magit-review-store-dir root)))
     (unless (file-directory-p dir)
       (make-directory dir t))
-    (magit-review--ensure-excluded root)
+    (magit-review--ensure-excluded root dir)
     (let ((readme (expand-file-name "README.md" dir)))
       (unless (file-exists-p readme)
-        (magit-review--write-file-atomic readme magit-review--store-readme)))
+        (magit-review--write-file-atomic readme (magit-review--store-readme root))))
     dir))
 
 (defvar magit-review--locks-held nil
@@ -358,7 +467,7 @@ and a holder only ever removes its own lock."
              :commits :stat)
   "Keys whose values are JSON arrays, even when empty.")
 
-(defconst magit-review--boolean-keys '(:outdated :binary :truncated :anchored)
+(defconst magit-review--boolean-keys '(:outdated :binary :truncated :anchored :external :exists)
   "Keys whose values are JSON booleans.")
 
 (defun magit-review--plist-p (value)
@@ -1189,19 +1298,30 @@ and rebase preserve all three."
                                               "hooks/post-rewrite")
                     root))
 
-(defun magit-review--hook-block (program emacs)
-  "Return the hook snippet calling PROGRAM with EMACS."
+(defun magit-review--hook-block (program emacs &optional store)
+  "Return the hook snippet calling PROGRAM with EMACS.
+If STORE is non-nil, pass it as --store-dir."
   (format "%s
 # Carry review threads forward when commits are amended or rebased.
 if [ -z \"$MAGIT_REVIEW_EMACS\" ]; then MAGIT_REVIEW_EMACS=%s; fi
 export MAGIT_REVIEW_EMACS
-%s reanchor --stdin --quiet || true
+%s%s reanchor --stdin --quiet || true
 %s
 "
           magit-review--hook-begin
           (shell-quote-argument emacs)
           (shell-quote-argument program)
+          (if store (concat " --store-dir " (shell-quote-argument store)) "")
           magit-review--hook-end))
+
+(defun magit-review-hook-store-setting (root)
+  "Return the store setting to record in ROOT's hook, or nil.
+Locations from git config (or the default) are seen by the hook
+itself.  Others (--store-dir, the environment, the Emacs option) may
+be missing when git runs the hook, so they are recorded in it."
+  (let ((loc (magit-review-store-location root)))
+    (unless (member (plist-get loc :source) '("git config magit-review.dir" "default"))
+      (plist-get loc :setting))))
 
 (defun magit-review-hook-installed-p (root)
   "Return non-nil if the magit-review post-rewrite hook is installed in ROOT."
@@ -1214,10 +1334,12 @@ export MAGIT_REVIEW_EMACS
 (defun magit-review-hook-install (root program emacs &optional force)
   "Install a post-rewrite hook in ROOT that runs PROGRAM with EMACS.
 An existing foreign hook is left untouched unless FORCE, in which case
-our block is appended (it must then be the only reader of stdin).
-Return the hook file."
+our block is appended (it must then be the only reader of stdin).  A
+store location the hook could not see itself is recorded in it, see
+`magit-review-hook-store-setting'.  Return the hook file."
   (let* ((file (magit-review--hook-file root))
-         (block (magit-review--hook-block program emacs))
+         (block (magit-review--hook-block program emacs
+                                          (magit-review-hook-store-setting root)))
          (content (and (file-exists-p file)
                        (with-temp-buffer (insert-file-contents file) (buffer-string)))))
     (cond

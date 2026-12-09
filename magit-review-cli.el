@@ -77,9 +77,12 @@ Maintenance:
   install-hook [--force]       Install the git post-rewrite hook
   uninstall-hook               Remove it
   path                         Print the review store directory
+                               (--json adds where the location came from)
 
 Global options:
   -C DIR        Run as if started in DIR
+  --store-dir D Use D for review stores: `in-repo' or a base directory
+                (overrides $MAGIT_REVIEW_DIR and git config magit-review.dir)
   --json        Machine readable JSON output
   --quiet       Suppress non-error output
 "
@@ -169,7 +172,7 @@ Global options:
     ("--body-file" . body-file) ("--stdin" . nil) ("--file" . file)
     ("--line" . line) ("--lines" . lines) ("--old" . nil)
     ("--status" . status) ("--all" . nil) ("--context" . context)
-    ("--max-lines" . max-lines) ("--needs-reply" . nil)
+    ("--max-lines" . max-lines) ("--store-dir" . store-dir) ("--needs-reply" . nil)
     ("--from" . from) ("--to" . to) ("--force" . nil)
     ("-h" . nil) ("--help" . nil))
   "Known options; the cdr names the value of options taking an argument.")
@@ -767,12 +770,31 @@ OPTIONS give explicit rewrites, otherwise they are detected."
       (executable-find "emacs")
       (expand-file-name invocation-name invocation-directory)))
 
+(defun magit-review-cli--cmd-path (root _positional _options)
+  "Print where ROOT's review store lives."
+  (let ((loc (magit-review-store-location root)))
+    (if magit-review-cli--json
+        (magit-review-cli--print-json
+         (list :path (plist-get loc :dir)
+               :source (plist-get loc :source)
+               :setting (plist-get loc :setting)
+               :external (and (plist-get loc :external) t)
+               :base (plist-get loc :base)
+               :repository (directory-file-name root)
+               :exists (and (file-directory-p (plist-get loc :dir)) t)))
+      (magit-review-cli--print "%s" (plist-get loc :dir)))))
+
 (defun magit-review-cli--cmd-install-hook (root _positional options)
   "Install the post-rewrite hook in ROOT, with --force in OPTIONS."
   (let ((file (magit-review-hook-install root (magit-review-cli--program)
                                          (magit-review-cli--emacs)
-                                         (magit-review-cli--opt options "--force"))))
-    (magit-review-cli--print "Installed post-rewrite hook in %s" file)))
+                                         (magit-review-cli--opt options "--force")))
+        (recorded (magit-review-hook-store-setting root)))
+    (magit-review-cli--print "Installed post-rewrite hook in %s" file)
+    (when recorded
+      (magit-review-cli--print
+       "The hook uses --store-dir %s (from %s); re-run install-hook if that changes."
+       recorded (plist-get (magit-review-store-location root) :source)))))
 
 (defun magit-review-cli--cmd-uninstall-hook (root _positional _options)
   "Uninstall the post-rewrite hook from ROOT."
@@ -796,7 +818,7 @@ OPTIONS give explicit rewrites, otherwise they are detected."
     ("reanchor" . magit-review-cli--cmd-reanchor)
     ("install-hook" . magit-review-cli--cmd-install-hook)
     ("uninstall-hook" . magit-review-cli--cmd-uninstall-hook)
-    ("path" . ,(lambda (r _p _o) (magit-review-cli--print "%s" (magit-review-store-dir r)))))
+    ("path" . magit-review-cli--cmd-path))
   "CLI commands.")
 
 (defun magit-review-cli-run (args)
@@ -805,6 +827,7 @@ OPTIONS give explicit rewrites, otherwise they are detected."
                (command (pop positional))
                (magit-review-cli--json (magit-review-cli--opt options "--json"))
                (magit-review-cli--quiet (magit-review-cli--opt options "--quiet" "-q"))
+               (magit-review-store-override (magit-review-cli--opt options "--store-dir"))
                (default-directory (file-name-as-directory
                                    (expand-file-name (or (magit-review-cli--opt options "-C")
                                                          default-directory)))))

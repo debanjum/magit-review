@@ -536,5 +536,150 @@
                                (magit-review-test-cli-ok "threads" c "--needs-reply"
                                                          "--author" "Kali" "--status" "resolved")))))))
 
+(defmacro magit-review-test-with-global-config (&rest body)
+  "Run BODY with a private global git config file bound to `global'."
+  (declare (indent 0) (debug t))
+  `(let* ((global (make-temp-file "mr-gitconfig"))
+          (process-environment (cons (concat "GIT_CONFIG_GLOBAL=" global) process-environment)))
+     (unwind-protect (progn (magit-review-clear-store-cache) ,@body)
+       (magit-review-clear-store-cache)
+       (delete-file global))))
+
+(ert-deftest magit-review-store-location-precedence ()
+  (magit-review-test-with-repo
+   (magit-review-test-with-global-config
+    (magit-review-test-commit "base" "a.txt" "a\n")
+    (let* ((root default-directory)
+           (base (file-name-as-directory (make-temp-file "mr-base" t)))
+           (other (file-name-as-directory (make-temp-file "mr-other" t))))
+      (cl-flet ((loc () (magit-review-clear-store-cache) (magit-review-store-location root)))
+        ;; Default: in the worktree.
+        (should (equal (plist-get (loc) :dir) (expand-file-name ".review/" root)))
+        (should (equal (plist-get (loc) :source) "default"))
+        ;; Emacs option, then $MAGIT_REVIEW_DEFAULT_DIR (what Emacs exports).
+        (let ((process-environment (cons (concat "MAGIT_REVIEW_DEFAULT_DIR=" other) process-environment)))
+          (should (string-prefix-p other (plist-get (loc) :dir)))
+          (let ((magit-review-store-directory base))
+            (should (string-prefix-p base (plist-get (loc) :dir)))
+            (should (equal (plist-get (loc) :source) "magit-review-store-directory"))))
+        ;; Global git config beats the Emacs option...
+        (magit-review-test-git "config" "--global" "magit-review.dir" (concat base "global"))
+        (let ((magit-review-store-directory other))
+          (should (string-prefix-p (concat base "global/") (plist-get (loc) :dir)))
+          (should (equal (plist-get (loc) :source) "git config magit-review.dir")))
+        ;; ...per-repo config beats global, including back to in-repo...
+        (magit-review-test-git "config" "magit-review.dir" "in-repo")
+        (should (equal (plist-get (loc) :dir) (expand-file-name ".review/" root)))
+        ;; ...the environment beats git config, and --store-dir beats everything.
+        (let ((process-environment (cons (concat "MAGIT_REVIEW_DIR=" base) process-environment)))
+          (should (equal (plist-get (loc) :source) "$MAGIT_REVIEW_DIR"))
+          (should (string-prefix-p base (plist-get (loc) :dir)))
+          (let ((magit-review-store-override "in-repo"))
+            (should (equal (plist-get (loc) :source) "--store-dir"))
+            (should (equal (plist-get (loc) :dir) (expand-file-name ".review/" root)))))
+        ;; ~ is expanded; relative paths are rejected.
+        (let ((magit-review-store-override "~/mr-store-test"))
+          (should (string-prefix-p (expand-file-name "~/mr-store-test/") (plist-get (loc) :dir))))
+        (let ((magit-review-store-override "relative/dir"))
+          (should-error (loc) :type 'magit-review-error)))
+      (delete-directory base t)
+      (delete-directory other t)))))
+
+(ert-deftest magit-review-external-store-end-to-end ()
+  (let* ((parent (file-name-as-directory (make-temp-file "mr-parent" t)))
+         (base (expand-file-name "stores/" parent))
+         (process-environment (magit-review-test-env))
+         (magit-review-test-date 1700000000))
+    (unwind-protect
+        (magit-review-test-with-global-config
+         (magit-review-test-git "config" "--global" "magit-review.dir" base)
+         (cl-flet ((make-repo (dir)
+                     (make-directory dir t)
+                     (let ((default-directory dir))
+                       (magit-review-test-git "init" "-q" "-b" "main")
+                       (magit-review-test-git "config" "user.name" "Tester")
+                       (magit-review-test-git "config" "user.email" "t@example.com")
+                       (magit-review-test-commit "base" "a.txt" "a\n")
+                       (magit-review-test-commit "change" "a.txt" "A\nb\n"))))
+           (let ((one (expand-file-name "one/proj/" parent))
+                 (two (expand-file-name "two/proj/" parent)))
+             (make-repo one)
+             (make-repo two)
+             (let* ((default-directory one)
+                    (path (magit-review-test-cli-json "path"))
+                    (store (plist-get path :path)))
+               ;; Readable, per-repository directory under the base.
+               (should (equal (plist-get path :source) "git config magit-review.dir"))
+               (should (eq (plist-get path :external) t))
+               (should (string-match-p "/stores/proj-[0-9a-f]\\{10\\}/\\'" store))
+               (should-not (plist-get path :exists))
+               (magit-review-test-cli-ok "comment" "HEAD" "--file" "a.txt" "--line" "1" "-m" "one")
+               (should (file-exists-p (expand-file-name "README.md" store)))
+               (should (string-match-p (regexp-quote (directory-file-name one))
+                                       (with-temp-buffer
+                                         (insert-file-contents (expand-file-name "README.md" store))
+                                         (buffer-string))))
+               ;; Nothing inside the worktree, info/exclude untouched.
+               (should-not (file-exists-p (expand-file-name ".review" one)))
+               (should-not (string-match-p "review"
+                                           (with-temp-buffer
+                                             (ignore-errors (insert-file-contents ".git/info/exclude"))
+                                             (buffer-string))))
+               (should (equal (magit-review-test-git "status" "--porcelain") ""))
+               ;; Same basename elsewhere: a different store.
+               (let ((default-directory two))
+                 (should-not (equal (plist-get (magit-review-test-cli-json "path") :path) store))
+                 (should (equal (magit-review-test-cli-json "threads") nil)))
+               ;; A linked worktree shares the repository's store.
+               (magit-review-test-git "worktree" "add" "-q" (expand-file-name "wt" parent) "HEAD")
+               (let ((default-directory (expand-file-name "wt/" parent)))
+                 (should (equal (plist-get (magit-review-test-cli-json "path") :path) store))
+                 (should (= 1 (length (magit-review-test-cli-json "threads")))))
+               ;; The hook follows git config without recording a location...
+               (magit-review-test-cli-ok "install-hook")
+               (should-not (string-match-p "--store-dir"
+                                           (with-temp-buffer
+                                             (insert-file-contents (magit-review--hook-file one))
+                                             (buffer-string))))
+               ;; ...and carries threads through an amend inside the external store.
+               (let ((new (magit-review-test-amend "a.txt" "zero\nA\nb\n")))
+                 (should (file-exists-p (expand-file-name (concat new ".json") store)))
+                 (should (equal (plist-get (plist-get (plist-get (car (magit-review-test-cli-json
+                                                                       "threads"))
+                                                                 :anchor)
+                                                      :new)
+                                           :start)
+                                2)))
+               ;; Badge-relevant listing, reanchor and list all see it.
+               (should (= 1 (length (magit-review-test-cli-json "list"))))
+               (should (equal (magit-review-test-cli-json "reanchor") nil))
+               ;; A per-repo override back to in-repo.
+               (magit-review-test-git "config" "magit-review.dir" "in-repo")
+               (should (equal (file-truename (plist-get (magit-review-test-cli-json "path") :path))
+                              (file-truename (expand-file-name ".review/" one))))
+               (magit-review-test-git "config" "--unset" "magit-review.dir")
+               ;; --store-dir (or the environment) is recorded in the hook.
+               (let ((alt (expand-file-name "alt/" parent)))
+                 (magit-review-test-cli-ok "--store-dir" alt "install-hook")
+                 (should (string-match-p (concat "--store-dir " (regexp-quote (shell-quote-argument alt)))
+                                         (with-temp-buffer
+                                           (insert-file-contents (magit-review--hook-file one))
+                                           (buffer-string))))
+                 (let ((process-environment (cons (concat "MAGIT_REVIEW_DIR=" alt) process-environment)))
+                   (should (string-prefix-p alt (plist-get (magit-review-test-cli-json "path") :path)))))
+               ;; Relative locations are an error.
+               (should (= 1 (car (magit-review-test-cli "--store-dir" "rel/dir" "path"))))))))
+      (delete-directory parent t))))
+
+(ert-deftest magit-review-store-inside-worktree-is-excluded ()
+  (magit-review-test-with-repo
+   (magit-review-test-commit "base" "a.txt" "a\n")
+   (magit-review-test-cli-ok "--store-dir" (expand-file-name "tmp/reviews" default-directory)
+                             "comment" "HEAD" "-m" "x")
+   (should (string-match-p "^/tmp/reviews/[^/]+/$"
+                           (with-temp-buffer (insert-file-contents ".git/info/exclude")
+                                             (buffer-string))))
+   (should (equal (magit-review-test-git "status" "--porcelain") ""))))
+
 (provide 'magit-review-core-test)
 ;;; magit-review-core-test.el ends here
