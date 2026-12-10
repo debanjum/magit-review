@@ -38,8 +38,9 @@ A few conventions keep the project easy to change:
 Files:
 
 - `magit-review-core.el`: storage, locking, JSON, diff parsing, anchors,
-  re-anchoring and hook management.  It needs no Magit.
-- `magit-review-cli.el` and `bin/magit-review`: the agent CLI.
+  re-anchoring, CLI launcher and hook management.  It needs no Magit.
+- `magit-review-cli.el` and `bin/magit-review`: the agent CLI and its
+  launcher for checkouts.
 - `magit-review.el`: the Magit UI, including rendering, commands, the
   compose buffer, log badges, live refresh and the thread list.
 - `test/`: ERT suites for the core, the CLI and the Magit UI.
@@ -63,7 +64,8 @@ flowchart LR
 Everything that reads or writes the store lives in
 `magit-review-core.el`, which depends only on Emacs and git.  The Magit
 UI loads it directly.  Every other client goes through the CLI:
-`bin/magit-review`, a small shell wrapper, runs `magit-review-cli.el` in
+a shell launcher (`bin/magit-review` in a checkout, or the one
+`magit-review-install-cli` writes) runs `magit-review-cli.el` in
 `emacs -Q --batch`, in about 0.1s per call.
 
 Because the UI and the CLI share one implementation, they can't drift
@@ -296,7 +298,8 @@ select their text.  Instead:
 
 #### Reloading after an update
 
-After pulling changes or running `straight-rebuild-package`, run
+package.el reloads magit-review when it upgrades it.  After updating it
+any other way (pulling a clone, `straight-rebuild-package`, …), run
 `M-x magit-review-reload` in your running Emacs.  It loads the newest
 code, rebuilds the keymaps and the `;` menu, clears cached badge counts,
 restarts live refresh, and re-renders every open Magit and thread
@@ -328,8 +331,9 @@ Customize them with `M-x customize-group RET magit-review`.
   other processes; `nil` disables live refresh (default 1).
 - `magit-review-edit-major-mode`: major mode for the compose buffer
   (default: `markdown-mode` if available, else `text-mode`).
-- `magit-review-cli-program`: the CLI that installed hooks run (default:
-  `bin/magit-review` next to the package).
+- `magit-review-cli-program`: where `magit-review-install-cli` writes
+  the command line launcher, and what installed hooks run (default
+  `~/.local/bin/magit-review`).
 - `magit-review-git-executable`: the git program (default `"git"`).
 - `magit-review-lock-timeout`: seconds to wait for the store lock
   (default 10).

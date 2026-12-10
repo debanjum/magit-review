@@ -22,7 +22,7 @@
 ;;; Commentary:
 
 ;; UI-independent core shared by the Magit front-end (`magit-review')
-;; and the agent CLI (`magit-review-cli', run via bin/magit-review).
+;; and the agent CLI (`magit-review-cli').
 ;; It depends only on Emacs and git, never on Magit, so the CLI starts
 ;; fast in `emacs --batch'.
 ;;
@@ -1294,6 +1294,57 @@ and rebase preserve all three."
                         (car cands))
            when (and pick (not (equal (car pick) old)))
            collect (cons old (car pick))))))))
+
+;;;; CLI launcher
+
+(defconst magit-review--launcher-marker "# magit-review CLI launcher"
+  "Line identifying launchers written by `magit-review-launcher-install'.")
+
+(defun magit-review-launcher-p (file)
+  "Return non-nil if FILE is a launcher from `magit-review-launcher-install'."
+  (and (file-regular-p file)
+       (with-temp-buffer
+         (insert-file-contents file nil 0 200)
+         (search-forward magit-review--launcher-marker nil t))))
+
+(defun magit-review-launcher-install (file lispdir emacs)
+  "Write FILE, a shell launcher running the CLI from LISPDIR with EMACS.
+package.el installs each version in its own NAME-VERSION directory and
+deletes the old one, so when LISPDIR is gone the launcher uses a
+magit-review-VERSION directory next to it.  An existing FILE is
+replaced, never written through, so a symlink there keeps its target.
+Return FILE."
+  (let ((file (expand-file-name file)))
+    (make-directory (file-name-directory file) t)
+    (when (or (file-exists-p file) (file-symlink-p file))
+      (delete-file file))
+    (let ((coding-system-for-write 'utf-8-unix))
+      (write-region
+       (format "#!/bin/sh
+%s, written by `magit-review-install-cli'.
+# Runs the magit-review package in $lispdir with `emacs --batch'.  If
+# a package.el upgrade replaced that directory, uses the new one next
+# to it.  Re-run the command if Emacs or the package moves elsewhere.
+lispdir=%s
+emacs=%s
+if [ ! -f \"$lispdir/magit-review-cli.el\" ]; then
+  for dir in \"${lispdir%%/*}\"/magit-review-[0-9]*; do
+    if [ -f \"$dir/magit-review-cli.el\" ]; then lispdir=$dir; fi
+  done
+fi
+MAGIT_REVIEW_BIN=%s
+export MAGIT_REVIEW_BIN
+exec \"${MAGIT_REVIEW_EMACS:-$emacs}\" -Q --batch \\
+  --eval \"(setq load-prefer-newer t)\" \\
+  -L \"$lispdir\" -l magit-review-cli -f magit-review-cli-main -- \"$@\"
+"
+               magit-review--launcher-marker
+               (shell-quote-argument (directory-file-name (expand-file-name lispdir)))
+               (shell-quote-argument emacs)
+               (shell-quote-argument file))
+       nil file nil 'silent))
+    (set-file-modes file #o755)
+    file))
 
 ;;;; Hook
 

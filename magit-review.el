@@ -29,12 +29,14 @@
 ;; review comments on commits and commit ranges, rendered natively in
 ;; Magit's revision and diff buffers.  Threads are persisted as JSON in
 ;; a hidden per-repository `.review/' directory and survive amend and
-;; rebase.  Agents use the `bin/magit-review' CLI, which shares
-;; `magit-review-core' with this package.
+;; rebase.  Agents use the `magit-review' command line tool, which
+;; shares `magit-review-core' with this package.
 ;;
 ;; Enable with (magit-review-mode 1), then in a revision or range diff
 ;; buffer press `;' for the review menu, `{' / `}' to move between
-;; threads.  See README.md for details.
+;; threads.  M-x magit-review-install-cli puts the command line tool on
+;; your PATH (see `magit-review-cli-program').  See the README for
+;; details.
 
 ;;; Code:
 
@@ -116,13 +118,13 @@ If nil, use `markdown-mode' when available, else `text-mode'."
   :group 'magit-review
   :type '(choice (const :tag "Automatic" nil) function))
 
-(defcustom magit-review-cli-program
-  (when-let* ((lib (locate-library "magit-review-core.el" t)))
-    (expand-file-name "bin/magit-review"
-                      (file-name-directory (file-truename lib))))
-  "Absolute path of the magit-review CLI, used by the git hook."
+(defcustom magit-review-cli-program "~/.local/bin/magit-review"
+  "Where the magit-review CLI is installed.
+`magit-review-install-cli' writes it here, and git hooks from
+`magit-review-install-hook' run it.  Agents find it if its directory
+is on their PATH."
   :group 'magit-review
-  :type '(choice (const nil) file))
+  :type 'file)
 
 ;;;; Faces
 
@@ -1471,16 +1473,39 @@ EXPLICIT, read the old and new commit."
       (expand-file-name invocation-name invocation-directory)))
 
 ;;;###autoload
+(defun magit-review-install-cli ()
+  "Install the magit-review command line tool as `magit-review-cli-program'.
+It is a small launcher that runs this package's CLI in `emacs --batch',
+for agents and git hooks.  It keeps working after package upgrades."
+  (interactive)
+  (let ((file (expand-file-name magit-review-cli-program))
+        (lib (or (locate-library "magit-review-cli")
+                 (user-error "Cannot find magit-review-cli on `load-path'"))))
+    (when (and (or (file-exists-p file) (file-symlink-p file))
+               (not (magit-review-launcher-p file))
+               (not (yes-or-no-p (format "Replace %s with a magit-review launcher? " file))))
+      (user-error "Aborted"))
+    (magit-review-launcher-install file (file-name-directory lib)
+                                   (magit-review--emacs-program))
+    (let ((found (executable-find "magit-review")))
+      (message "Installed %s%s" file
+               (cond ((and found (file-equal-p found file)) "")
+                     (found (format "; note that `magit-review' on `exec-path' is %s" found))
+                     (t (format "; add %s to PATH so agents find it"
+                                (file-name-directory file))))))))
+
+;;;###autoload
 (defun magit-review-install-hook (&optional force)
   "Install a git post-rewrite hook carrying threads through amend/rebase.
-With prefix argument FORCE, append to an existing foreign hook."
+The hook runs `magit-review-cli-program'.  With prefix argument FORCE,
+append to an existing foreign hook."
   (interactive "P")
-  (let ((root (or (magit-toplevel) (user-error "Not in a git repository"))))
-    (unless (and magit-review-cli-program (file-executable-p magit-review-cli-program))
-      (user-error "Set `magit-review-cli-program' to the bin/magit-review script"))
+  (let ((root (or (magit-toplevel) (user-error "Not in a git repository")))
+        (cli (expand-file-name magit-review-cli-program)))
+    (unless (file-executable-p cli)
+      (user-error "No CLI at %s; run `magit-review-install-cli' first" cli))
     (magit-review--export-store-default)
-    (let ((file (magit-review-hook-install root magit-review-cli-program
-                                           (magit-review--emacs-program) force))
+    (let ((file (magit-review-hook-install root cli (magit-review--emacs-program) force))
           (recorded (magit-review-hook-store-setting root)))
       (message "Installed %s%s" file
                (if recorded

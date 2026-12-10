@@ -52,16 +52,15 @@ newer.
   :config (magit-review-mode 1))
 ```
 
-Elpaca and `package-vc-install` work too.
+Elpaca and `package-vc-install` work too.  Once magit-review is on MELPA,
+so will `:ensure t`.
 
 **2. The command line tool.**  Your agents, scripts and the git hook use
-the `magit-review` command: the `bin/magit-review` launcher in this
-repository.  Link it into a directory on your `PATH` and on your agents'
-`PATH`.  With straight.el:
-
-```sh
-ln -s ~/.emacs.d/straight/repos/magit-review/bin/magit-review ~/.local/bin/magit-review
-```
+the `magit-review` command.  Run `M-x magit-review-install-cli` once: it
+writes a small launcher to `~/.local/bin/magit-review` (see
+`magit-review-cli-program`).  Make sure that directory is on your `PATH`
+and on your agents' `PATH`.  The launcher runs the installed package, so
+it stays in step with Emacs and keeps working across package upgrades.
 
 **3. The git hook (optional).**  In each repository, a `post-rewrite`
 hook carries threads through amend and rebase as they happen.  Without

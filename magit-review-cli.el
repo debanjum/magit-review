@@ -22,7 +22,8 @@
 ;;; Commentary:
 
 ;; Command line interface used by agents and by the git post-rewrite
-;; hook.  It is run in `emacs --batch' by bin/magit-review and shares
+;; hook.  Its launcher (bin/magit-review in a checkout, or one written
+;; by `magit-review-install-cli') runs it in `emacs --batch'.  It shares
 ;; all storage and anchoring logic with the Magit front-end through
 ;; `magit-review-core'.  Run "magit-review help" for usage.
 
@@ -773,12 +774,11 @@ OPTIONS give explicit rewrites, otherwise they are detected."
                                    (nth 2 r) (if (= 1 (nth 2 r)) "" "s") (nth 3 r)))))))
 
 (defun magit-review-cli--program ()
-  "Return the absolute path of the CLI wrapper."
+  "Return the absolute path of the launcher running this CLI.
+Both bin/magit-review and launchers from `magit-review-install-cli'
+export it as $MAGIT_REVIEW_BIN."
   (or (getenv "MAGIT_REVIEW_BIN")
-      (expand-file-name "bin/magit-review"
-                        (file-name-directory
-                         (file-truename (or load-file-name
-                                            (locate-library "magit-review-cli")))))))
+      (magit-review--error "$MAGIT_REVIEW_BIN is unset; run the CLI through its launcher")))
 
 (defun magit-review-cli--emacs ()
   "Return the Emacs executable to record in the hook."

@@ -349,6 +349,42 @@
      (should (string-prefix-p "#!/bin/sh\necho mine\n"
                               (with-temp-buffer (insert-file-contents hook) (buffer-string)))))))
 
+(ert-deftest magit-review-launcher-survives-package-upgrade ()
+  (let* ((elpa (make-temp-file "mr-elpa" t))
+         (old (expand-file-name "magit-review-0.1.0" elpa))
+         (bin (expand-file-name "bin/magit-review" elpa))
+         (emacs (expand-file-name invocation-name invocation-directory)))
+    (unwind-protect
+        (magit-review-test-with-repo
+          (make-directory old)
+          (dolist (f '("magit-review-core.el" "magit-review-cli.el"))
+            (copy-file (expand-file-name f magit-review-test-root) (file-name-as-directory old)))
+          ;; A symlink at the destination is replaced, not written through.
+          (make-directory (file-name-directory bin))
+          (magit-review-test-write (expand-file-name "target" elpa) "keep\n")
+          (make-symbolic-link (expand-file-name "target" elpa) bin)
+          (magit-review-launcher-install bin old emacs)
+          (should (magit-review-launcher-p bin))
+          (should (equal "keep\n" (with-temp-buffer
+                                    (insert-file-contents (expand-file-name "target" elpa))
+                                    (buffer-string))))
+          ;; package.el installs the new version beside the old one, then
+          ;; deletes the old one.
+          (rename-file old (expand-file-name "magit-review-0.2.0" elpa))
+          (magit-review-test-commit "base" "a.txt" magit-review-test-base)
+          (magit-review-test-commit "change" "a.txt" (magit-review-test-lines "one" "TWO"))
+          (let ((magit-review-test-cli bin))
+            (magit-review-test-cli-ok "install-hook")
+            (should (string-match-p (regexp-quote bin)
+                                    (with-temp-buffer
+                                      (insert-file-contents (magit-review--hook-file default-directory))
+                                      (buffer-string))))
+            (magit-review-test-cli-ok "comment" "HEAD" "--file" "a.txt" "--line" "2" "-m" "two"))
+          (let ((new (magit-review-test-amend "a.txt" (magit-review-test-lines "zero" "one" "TWO"))))
+            (should (equal (plist-get (plist-get (car (magit-review-test-threads new)) :anchor) :new)
+                           '(:start 3 :end 3)))))
+      (delete-directory elpa t))))
+
 (ert-deftest magit-review-cli-reanchor-auto-and-explicit ()
   (magit-review-test-with-repo
    (magit-review-test-commit "base" "a.txt" magit-review-test-base)
