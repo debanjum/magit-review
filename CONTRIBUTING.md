@@ -15,6 +15,7 @@ leaves out.
 ```sh
 make compile    # byte-compile with warnings as errors
 make test       # ERT: core, CLI (spawns bin/magit-review), Magit UI in batch
+make lint       # checkdoc and package-lint, failing on any finding
 make test-web   # Bun integration tests for web/
 ```
 
@@ -22,6 +23,13 @@ The Makefile finds Magit and its dependencies in a straight.el build
 tree (`~/.emacs.d/straight/build`, or `STRAIGHT_BUILD=...`), else among
 the packages installed with package.el.  Set `MAGIT_LOAD_PATH="-L ..."`
 to point it elsewhere.
+
+`make lint` needs a current
+[package-lint](https://github.com/purcell/package-lint): install it with
+package.el, or pass `LINT_LOAD_PATH="-L /path/to/package-lint"`.
+
+CI runs all of these on every push and pull request, on Emacs 30.1 and
+31.1 (see `.github/workflows/ci.yml`).
 
 A few conventions keep the project easy to change:
 
@@ -45,6 +53,7 @@ Files:
   compose buffer, log badges, live refresh and the thread list.
 - `test/`: ERT suites for the core, the CLI and the Magit UI.
 - `web/`: the optional web app.  It isn't part of the Emacs package.
+- `.github/workflows/ci.yml`: continuous integration.
 
 ## Architecture
 

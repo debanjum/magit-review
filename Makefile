@@ -11,7 +11,7 @@ BATCH = $(EMACS) -Q --batch $(MAGIT_LOAD_PATH) -L . -L test
 
 ELS = $(wildcard magit-review*.el)
 
-.PHONY: all compile test test-core test-ui test-web clean
+.PHONY: all compile test test-core test-ui test-web lint checkdoc package-lint clean
 
 all: compile test
 
@@ -31,6 +31,19 @@ test:
 
 test-web:
 	bun test web/test
+
+# package-lint must be on the load path: install it with package.el, or
+# pass e.g. LINT_LOAD_PATH="-L /path/to/package-lint".
+LINT_LOAD_PATH ?=
+
+lint: checkdoc package-lint
+
+# checkdoc only prints its findings, so count them and fail on any.
+checkdoc:
+	$(BATCH) -l checkdoc --eval "(let ((n 0)) (advice-add 'checkdoc-error :before (lambda (&rest _) (setq n (1+ n)))) (dolist (f '($(foreach f,$(ELS),\"$(f)\"))) (checkdoc-file f)) (kill-emacs (min n 1)))"
+
+package-lint:
+	$(BATCH) $(LINT_LOAD_PATH) -l package-lint --eval "(setq package-lint-main-file \"magit-review.el\")" -f package-lint-batch-and-exit $(ELS)
 
 clean:
 	rm -f *.elc test/*.elc
