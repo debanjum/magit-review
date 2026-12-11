@@ -4,7 +4,7 @@
 
 magit-review brings local, per-commit code review to Magit.  You and your
 coding agents (Claude Code, Codex,
-[Pipali](https://github.com/khoj-ai/pipali), …) leave threaded inline
+[Pipali](https://github.com/khoj-ai/pipali)) leave threaded inline
 comments on commits and commit ranges.  Threads render right inside
 Magit's diff buffers and on your phone, and they follow your commits
 through `git commit --amend` and `git rebase`.  Everything is plain JSON
@@ -20,13 +20,12 @@ coding agents you need a review loop *before* you push.  Otherwise
 external reviewers become first-pass editors for code you haven't really
 read, and you end up maintaining code you don't fully understand.
 
-```mermaid
-flowchart LR
-    agent["🤖 Agent commits"] --> review
-    review["👀 You review each commit<br/>in Magit or on your phone"]
-    review -- "inline threads" --> fix["🤖 Agent replies,<br/>amends or rebases"]
-    fix -- "threads follow the<br/>rewritten commits" --> review
-    review -- "history reads cleanly" --> push["🚀 git push"]
+```text
+  Agent commits ──► You review in Magit / phone ──► git push
+        ▲                        │
+        │  amend / rebase        │ inline threads
+        │  (threads follow)      ▼
+        └───────── Agent replies & fixes via CLI
 ```
 
 - **Understand what you ship.**  Read each commit, question assumptions
@@ -73,6 +72,8 @@ magit-review install-hook        # or M-x magit-review-install-hook
 
 ## Review in Emacs
 
+![A Magit log with review badges next to commits: ●1 for threads awaiting your reply, ○1 for threads waiting on others, ✓ once every thread is resolved](docs/images/emacs-log-badges.png)
+
 Open a commit (`RET` on it in a log, or `magit-show-commit`) or a range
 diff (`d r` with `A..B`), then press `;` for the review menu.
 
@@ -96,8 +97,6 @@ stack of commits for what still needs you:
 | `○M` | M open threads are waiting on an agent or colleague: you wrote last |
 | `✓` | Every thread is resolved |
 
-![A Magit log with review badges next to commits: ●1 for threads awaiting your reply, ○1 for threads waiting on others, ✓ once every thread is resolved](docs/images/emacs-log-badges.png)
-
 Comments are Markdown, written in their own buffer (`C-c C-c` posts).
 When an agent writes, visible review buffers update within a second.
 Every key and option is in the [reference](CONTRIBUTING.md#emacs).
@@ -105,7 +104,7 @@ Every key and option is in the [reference](CONTRIBUTING.md#emacs).
 ## Bring in your agents
 
 Agents work on the same threads through the CLI.  Paste this into your
-agent's instructions (`AGENTS.md`, `CLAUDE.md`, …):
+agent's instructions (`AGENTS.md`, `CLAUDE.md`):
 
 ```text
 Code review threads for this repo live in .review/ and are managed with
@@ -133,6 +132,8 @@ Emacs, your agents and your phone share one store.  When an agent
 replies, the open page updates within a second.
 
 <p align="center">
+  <img src="docs/images/web-phone-log.png" width="320" alt="Commit list in the web app on a phone, showing review badges and All, Open, and Needs my reply filters">
+  &nbsp;&nbsp;&nbsp;
   <img src="docs/images/web-phone.png" width="320" alt="The web app on a phone: a commit's diff with an open thread, the reviewer's question, Claude's reply, and Reply and Resolve buttons">
 </p>
 
@@ -145,7 +146,7 @@ bun web/server.ts --repo ~/src/project   # http://127.0.0.1:7317
 tailscale serve --bg 7317                # https://<machine>.<tailnet>.ts.net
 ```
 
-Open the `https://…ts.net` address on your phone and add it to your home
+Open that `https://` address on your phone and add it to your home
 screen.  There's no login, so keep the server on localhost and reach it
 only through your tailnet: `tailscale serve`, never `funnel`.
 [web/README.md](web/README.md) covers configuration, security, the
