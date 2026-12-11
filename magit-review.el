@@ -454,7 +454,7 @@ Relative paths are resolved against ROOT."
   "Regexp matching the indentation and marker of a Markdown list item.")
 
 (defun magit-review--table-row-p (line)
-  "Return non-nil if LINE looks like a Markdown table row."
+  "Return non-nil when LINE is a Markdown table row."
   (or (string-match-p "\\`[ \t]*|" line)
       (string-match-p "\\`[ \t]*:?-+:?[ \t]*|" line)
       (>= (cl-count ?| line) 2)))
@@ -962,7 +962,7 @@ buffers, and open thread counts on commits in log and status buffers."
 ;;;; Thread lookup
 
 (defun magit-review--assert-target ()
-  "Signal an error unless the current buffer shows a review target."
+  "Signal an error unless the current buffer is a review target."
   (unless (and magit-review-buffer-mode magit-review--target)
     (user-error "No reviewable commit or range here (use a revision or A..B diff buffer)")))
 

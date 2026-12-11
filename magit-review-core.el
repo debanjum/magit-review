@@ -223,7 +223,7 @@ git config magit-review.dir, this option, $MAGIT_REVIEW_DEFAULT_DIR."
      (t (cons 'in-repo "default")))))
 
 (defun magit-review--in-repo-setting-p (value)
-  "Return non-nil if VALUE selects the in-repo store."
+  "Return non-nil when VALUE is the in-repo store setting."
   (or (eq value 'in-repo)
       (and (stringp value) (string-equal-ignore-case (string-trim value) "in-repo"))))
 
@@ -471,7 +471,7 @@ and a holder only ever removes its own lock."
   "Keys whose values are JSON booleans.")
 
 (defun magit-review--plist-p (value)
-  "Return non-nil if VALUE looks like a plist object."
+  "Return non-nil when VALUE is a plist object."
   (and (consp value) (keywordp (car value))))
 
 (defun magit-review--valid-text (string)
@@ -1391,7 +1391,7 @@ be missing when git runs the hook, so they are recorded in it."
            (search-forward magit-review--hook-begin nil t)))))
 
 (defun magit-review-hook-install (root program emacs &optional force)
-  "Install a post-rewrite hook in ROOT that runs PROGRAM with EMACS.
+  "Install a post-rewrite hook in ROOT using PROGRAM and EMACS.
 An existing foreign hook is left untouched unless FORCE, in which case
 our block is appended (it must then be the only reader of stdin).  A
 store location the hook could not see itself is recorded in it, see

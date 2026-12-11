@@ -359,7 +359,7 @@ anchor is in the diff, `file' otherwise."
   (cl-count kind lines :key (lambda (l) (plist-get l :kind))))
 
 (defun magit-review-cli--file-summary (root target anchor n max-lines)
-  "Summarize the changes to ANCHOR's file in ROOT's TARGET.
+  "Summarize the diff for ANCHOR's file in ROOT's TARGET.
 Hunks have N context lines; at most MAX-LINES diff lines are included
 \(0 means no limit).  Later hunks keep their header and counts."
   (let* ((files (magit-review-target-diff root target n))
