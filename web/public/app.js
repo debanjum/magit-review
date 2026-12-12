@@ -130,6 +130,8 @@ const state = {
   pending: null,       // {dir, sha} cross-commit jump awaiting a repeated tap
   composer: null,      // {key, title, submit}
   events: null,
+  client: null,        // version of this page's code, from the server
+  stale: false,        // the server now serves a different client
 };
 
 const SCOPES = { all: "All", open: "Open", needs: "Needs my reply" };
@@ -182,6 +184,8 @@ function setTitle(main, sub = "", back = null) {
 }
 
 async function route({ live = false } = {}) {
+  // Never reload under an open composer; its draft is saved, but the sheet would close.
+  if (state.stale && !state.composer) return location.reload();
   const { parts, params } = parseHash();
   if (!live) {
     clearSelection();
@@ -726,6 +730,15 @@ function connectEvents(repo) {
   if (state.events?.repo === repo) return;
   state.events?.source.close();
   const source = new EventSource(`/api/events?repo=${encodeURIComponent(repo)}`);
+  // A restarted server may serve a newer client: reload to match its API.
+  source.addEventListener("hello", (e) => {
+    const { client } = JSON.parse(e.data);
+    state.client ??= client;
+    if (client !== state.client) {
+      state.stale = true;
+      refresh().catch(() => {});
+    }
+  });
   source.addEventListener("change", () => {
     clearTimeout(refreshTimer);
     refreshTimer = setTimeout(() => refresh().catch(() => {}), 250);

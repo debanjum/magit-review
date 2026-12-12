@@ -9,9 +9,9 @@
 // See web/README.md.
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 
 // ---------------------------------------------------------------- config
 
@@ -352,6 +352,23 @@ const MIME: Record<string, string> = {
   ".png": "image/png",
 };
 
+/**
+ * The client in web/public, read once at startup so that pages always
+ * match this server's API.  Its version changes whenever any file does.
+ */
+function loadClient() {
+  const files = new Map<string, { body: Buffer; type: string }>();
+  const hash = createHash("sha1");
+  for (const rel of (readdirSync(PUBLIC, { recursive: true }) as string[]).sort()) {
+    const path = join(PUBLIC, rel);
+    if (statSync(path).isDirectory()) continue;
+    const body = readFileSync(path);
+    hash.update(rel).update(body);
+    files.set(rel, { body, type: MIME[extname(rel)] ?? "application/octet-stream" });
+  }
+  return { files, version: hash.digest("hex").slice(0, 12) };
+}
+
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -385,6 +402,7 @@ export async function createServer(config: Config) {
     if (!repos.some((r) => r.path === repo.path)) repos.push(repo);
   }
   const watcher = new StoreWatcher(config, repos);
+  const client = loadClient();
 
   async function api(req: Request, url: URL): Promise<Response> {
     const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent); // ["api", ...]
@@ -406,7 +424,7 @@ export async function createServer(config: Config) {
               controller.enqueue(enc.encode(s));
             } catch {}
           };
-          send(`retry: 2000\nevent: hello\ndata: ${JSON.stringify({ repo: repo.id })}\n\n`);
+          send(`retry: 2000\nevent: hello\ndata: ${JSON.stringify({ repo: repo.id, client: client.version })}\n\n`);
           unsubscribe = watcher.subscribe(repo, (stamp) =>
             send(`event: change\ndata: ${JSON.stringify({ repo: repo.id, stamp })}\n\n`),
           );
@@ -507,17 +525,10 @@ export async function createServer(config: Config) {
       }
     }
 
-    // Static files from web/public only.
-    const rel = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
-    const file = resolve(PUBLIC, rel);
-    if (!file.startsWith(PUBLIC + sep) || !existsSync(file) || statSync(file).isDirectory())
-      return new Response("Not found", { status: 404 });
-    return new Response(Bun.file(file), {
-      headers: {
-        "Content-Type": MIME[extname(file)] ?? "application/octet-stream",
-        "Cache-Control": "no-cache",
-      },
-    });
+    // Static files: only the startup snapshot of web/public.
+    const file = client.files.get(url.pathname === "/" ? "index.html" : url.pathname.slice(1));
+    if (!file) return new Response("Not found", { status: 404 });
+    return new Response(file.body, { headers: { "Content-Type": file.type, "Cache-Control": "no-cache" } });
   }
 
   const server = Bun.serve({ hostname: config.host, port: config.port, idleTimeout: 60, fetch: handle });

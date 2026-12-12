@@ -177,6 +177,11 @@ bun test web/test            # or: make test-web
 bun web/tools/make-icons.ts  # regenerate the PNG icons from the SVG design
 ```
 
+The server reads `public/` once at startup, so restart it after
+changing the client or pulling a new version.  Pages that are open
+reload themselves when they reconnect to a server with a different
+client.
+
 The tests start the real server against temporary repositories, with
 your git config isolated.  All their review writes go through the real
 CLI.

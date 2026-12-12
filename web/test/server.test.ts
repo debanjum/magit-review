@@ -245,7 +245,8 @@ describe("reviewing", () => {
       }
       return pattern.test(text);
     };
-    expect(await until(/event: hello/, 3000)).toBe(true);
+    // The client version lets open pages notice a restart with new code.
+    expect(await until(/event: hello\ndata: \{[^\n]*"client":"[0-9a-f]{12}"/, 3000)).toBe(true);
     await Bun.sleep(300);
     sh(repo, CLI, "comment", head, "--author", "Agent", "-m", "From an agent");
     expect(await until(/event: change/, 5000)).toBe(true);
