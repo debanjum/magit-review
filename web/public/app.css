@@ -139,6 +139,7 @@ button:disabled { opacity: 0.5; }
   white-space: nowrap;
 }
 .pill.unpushed { border-color: var(--accent); color: var(--accent); }
+.pill.remote { border-color: var(--ok); color: var(--ok); flex: none; align-self: center; }
 .pill.outdated { border-color: var(--danger); color: var(--danger); }
 .filters { display: flex; gap: 6px; margin: 4px 0 10px; overflow-x: auto; }
 .more { display: block; margin: 12px auto; }

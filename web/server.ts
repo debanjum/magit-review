@@ -214,18 +214,40 @@ function countsByCommit(threads: any[], me: string) {
   return counts;
 }
 
+/**
+ * Where BRANCH stands against its remote counterpart: its upstream, else
+ * origin/BRANCH.  Null without a counterpart, e.g. on a detached HEAD.
+ */
+async function upstreamStatus(repo: Repo, branch: string | null) {
+  if (!branch) return null;
+  const fallback = `refs/remotes/origin/${branch}`;
+  const ref =
+    (await gitMaybe(repo, ["rev-parse", "--symbolic-full-name", "@{upstream}"])) ||
+    ((await gitMaybe(repo, ["show-ref", "--verify", "--quiet", fallback])) === null ? null : fallback);
+  if (!ref) return null;
+  const [sha, sides] = await Promise.all([
+    gitMaybe(repo, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]),
+    gitMaybe(repo, ["rev-list", "--left-right", `${ref}...HEAD`]),
+  ]);
+  if (!sha || sides === null) return null;
+  const lines = sides.split("\n").filter(Boolean);
+  const unpushed = lines.filter((l) => l.startsWith(">")).map((l) => l.slice(1));
+  const name = ref.replace(/^refs\/(remotes|heads)\//, "");
+  return {
+    upstream: { name, sha, ahead: unpushed.length, behind: lines.length - unpushed.length },
+    unpushed: new Set(unpushed),
+  };
+}
+
 async function listCommits(config: Config, repo: Repo, limit: number) {
-  const [log, upstream, threads, branch] = await Promise.all([
+  const [log, threads, branch] = await Promise.all([
     git(repo, ["log", `-n${limit}`, "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1f%P%x1e", "HEAD"]).catch(
       () => "",
     ),
-    gitMaybe(repo, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]),
     cli(config, repo, ["threads", "--all"]),
-    gitMaybe(repo, ["rev-parse", "--abbrev-ref", "HEAD"]),
+    gitMaybe(repo, ["symbolic-ref", "--short", "--quiet", "HEAD"]),
   ]);
-  const unpushed = new Set(
-    upstream ? (await git(repo, ["rev-list", "@{upstream}..HEAD"])).split("\n").filter(Boolean) : [],
-  );
+  const sync = await upstreamStatus(repo, branch);
   const counts = countsByCommit(threads ?? [], repo.me);
   const commits = log
     .split("\x1e")
@@ -236,11 +258,11 @@ async function listCommits(config: Config, repo: Repo, limit: number) {
       return {
         sha, short, subject, author, date,
         parents: parents ? parents.split(" ") : [],
-        unpushed: upstream ? unpushed.has(sha) : null,
+        unpushed: sync ? sync.unpushed.has(sha) : null,
         counts: counts[sha] ?? null,
       };
     });
-  return { repo: publicRepo(repo), branch, upstream, me: repo.me, commits };
+  return { repo: publicRepo(repo), branch, upstream: sync?.upstream ?? null, me: repo.me, commits };
 }
 
 async function commitView(config: Config, repo: Repo, sha: string) {

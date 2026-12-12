@@ -139,8 +139,17 @@ proxying across reboots by itself.
   - `○M`: threads waiting on others
   - `✓`: all resolved
 
-  Commits that aren't on the upstream yet get an *unpushed* tag (when
-  the branch has an upstream).  The filters at the top are *All*,
+  As in Magit, the list shows where the branch stands against its
+  remote counterpart (its upstream, or else `origin/<branch>`).  That
+  way you can tell which commits are still to be reviewed before you
+  push, and from their badges, where each one's review stands.  The
+  header says whether the branch is up to date, ahead, behind or
+  diverged.  The commit the remote points at is labelled with its name
+  (e.g. `origin/main`) when it is in the list, so the commits above
+  it are the unpushed ones.  Unpushed commits that the label doesn't
+  cover get an *unpushed* tag instead: all of them when the label
+  isn't shown (the branch diverged, the remote's commit is further
+  down, or a filter hides it).  The filters at the top are *All*,
   *Open* and *Needs my reply*.
 - **Commit page.**  At the top: the full commit message, then a
   collapsible list of changed files with `+/−` counts.  Tap a file

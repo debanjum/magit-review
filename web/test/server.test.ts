@@ -41,8 +41,9 @@ function cliJson(repo: string, ...args: string[]) {
 }
 
 const repo = join(tmp, "proj");
+const peer = join(tmp, "peer");
 const other = join(tmp, "not-allowed");
-let base: string, pushed: string, head: string, server: any, url: string, id: string;
+let base: string, pushed: string, head: string, server: any, url: string, id: string, peerId: string;
 
 beforeAll(async () => {
   const remote = join(tmp, "remote.git");
@@ -53,14 +54,15 @@ beforeAll(async () => {
   sh(repo, "git", "remote", "add", "origin", remote);
   sh(repo, "git", "push", "-q", "-u", "origin", "main");
   head = commit(repo, "a.txt", "one\nTWO\nthree\nfour\n", "Unpushed change\n\nWith a body.");
+  sh(tmp, "git", "clone", "-q", remote, peer);
   sh(tmp, "git", "init", "-q", other);
   commit(other, "x.txt", "x\n", "Other");
 
-  const config = loadConfig(["--repo", repo, "--port", "0", "--allowed-host", "review.example"], {});
+  const config = loadConfig(["--repo", repo, "--repo", peer, "--port", "0", "--allowed-host", "review.example"], {});
   const s = await createServer(config);
   server = s.server;
   url = s.url;
-  id = s.repos[0].id;
+  [id, peerId] = s.repos.map((r) => r.id);
 });
 
 afterAll(() => {
@@ -115,7 +117,7 @@ describe("configuration", () => {
 describe("security", () => {
   test("only allowlisted repositories are reachable", async () => {
     const repos = await (await get("/api/repos")).json();
-    expect(repos.repos.map((r: any) => r.path)).toEqual([repo]);
+    expect(repos.repos.map((r: any) => r.path)).toEqual([repo, peer]);
     expect((await get(`/api/repos/${encodeURIComponent(other)}/commits`)).status).toBe(403);
     expect((await get(`/api/repos/nope-123456/commits`)).status).toBe(403);
     expect((await get(`/api/repos/${encodeURIComponent(repo + "/../not-allowed")}/commits`)).status).toBe(403);
@@ -152,10 +154,32 @@ describe("security", () => {
 describe("reviewing", () => {
   test("commit stack: newest first, unpushed marked, badges counted", async () => {
     const r = await (await get(`/api/repos/${id}/commits`)).json();
-    expect(r.upstream).toBe("origin/main");
+    expect(r.branch).toBe("main");
+    expect(r.upstream).toEqual({ name: "origin/main", sha: pushed, ahead: 1, behind: 0 });
     expect(r.commits.map((c: any) => c.sha)).toEqual([head, pushed, base]);
     expect(r.commits.map((c: any) => c.unpushed)).toEqual([true, false, false]);
     expect(r.commits[0].counts).toBe(null);
+  });
+
+  test("commit stack: ahead, behind and diverged against the remote counterpart", async () => {
+    const stack = async () => {
+      const r = await (await get(`/api/repos/${peerId}/commits`)).json();
+      return { branch: r.branch, upstream: r.upstream, unpushed: r.commits.map((c: any) => c.unpushed) };
+    };
+    const origin = (ahead: number, behind: number) => ({ name: "origin/main", sha: pushed, ahead, behind });
+    expect(await stack()).toEqual({ branch: "main", upstream: origin(0, 0), unpushed: [false, false] });
+    sh(peer, "git", "reset", "-q", "--hard", base);
+    expect(await stack()).toEqual({ branch: "main", upstream: origin(0, 1), unpushed: [false] });
+    const local = commit(peer, "c.txt", "c\n", "Local change");
+    expect(await stack()).toEqual({ branch: "main", upstream: origin(1, 1), unpushed: [true, false] });
+    // Pushed without -u: origin/<branch> still counts.
+    sh(peer, "git", "branch", "-q", "--unset-upstream");
+    expect(await stack()).toEqual({ branch: "main", upstream: origin(1, 1), unpushed: [true, false] });
+    // Neither a local-only branch nor a detached HEAD (despite origin/HEAD) has one.
+    sh(peer, "git", "checkout", "-q", "-b", "topic");
+    expect(await stack()).toEqual({ branch: "topic", upstream: null, unpushed: [null, null] });
+    sh(peer, "git", "checkout", "-q", "--detach", local);
+    expect(await stack()).toEqual({ branch: null, upstream: null, unpushed: [null, null] });
   });
 
   test("commit view: message, files with stats, threads", async () => {

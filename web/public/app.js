@@ -233,11 +233,19 @@ async function loadStack(force = false) {
   return state.stack;
 }
 
+/** How the branch stands against its remote counterpart, in words. */
+function syncStatus({ branch, upstream: u }) {
+  if (!u) return branch ? "no upstream" : "detached";
+  if (u.ahead && u.behind) return `diverged: ${u.ahead} ahead, ${u.behind} behind ${u.name}`;
+  if (u.ahead) return `${u.ahead} ahead of ${u.name}`;
+  if (u.behind) return `${u.behind} behind ${u.name}`;
+  return `up to date with ${u.name}`;
+}
+
 async function showStack(live) {
   const stack = await loadStack(true);
   const repoName = stack.repo.name;
-  const upstream = stack.upstream ? ` · ↑ ${stack.upstream}` : "";
-  setTitle(repoName, `${stack.branch || "HEAD"}${upstream}`, state.repos.length > 1 ? "#/" : null);
+  setTitle(repoName, `${stack.branch || "HEAD"} · ${syncStatus(stack)}`, state.repos.length > 1 ? "#/" : null);
   $("#nav").hidden = true;
   const scrollY = window.scrollY;
 
@@ -252,16 +260,22 @@ async function showStack(live) {
         },
       })));
   const commits = stack.commits.filter((c) => state.filter === "all" || commitInScope(c, state.filter));
+  // Rows above the origin label are unpushed by implication: tag only the rest.
+  const labelAt = commits.findIndex((c) => c.sha === stack.upstream?.sha);
   const list = commits.length
-    ? el("ul", { class: "list card" }, commits.map((c) => el("li", {},
+    ? el("ul", { class: "list card" }, commits.map((c, i) => el("li", {},
         el("a", { class: "row", href: `#/r/${encodeURIComponent(state.repo)}/c/${c.sha}` },
           el("div", { class: "row-top" },
             el("span", { class: "sha", text: c.short }),
+            i === labelAt
+              ? el("span", { class: "pill remote", text: stack.upstream.name,
+                             title: `${stack.upstream.name} is at this commit` })
+              : null,
             el("span", { class: "row-title", text: c.subject }),
             badges(c.counts)),
           el("div", { class: "row-sub" },
             el("span", { text: `${c.author} · ${ago(c.date)}` }),
-            c.unpushed ? el("span", { class: "pill unpushed", text: "unpushed" }) : null,
+            c.unpushed && i > labelAt ? el("span", { class: "pill unpushed", text: "unpushed" }) : null,
             c.parents.length > 1 ? el("span", { class: "pill", text: "merge" }) : null)))))
     : el("div", { class: "empty", text: state.filter === "all" ? "No commits." : "No commits match this filter." });
   const more = stack.commits.length >= state.limit
