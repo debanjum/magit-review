@@ -701,8 +701,8 @@ verbatim.  Explicit line breaks are always preserved."
            by-pos)
           ;; Commit-level threads and the summary, above the diff.
           (let ((pos (plist-get scan :commit-pos))
-                (commit-threads (mapcar #'car (nreverse commit-rows))))
-            (push (list :ids (mapcar (lambda (th) (plist-get th :id)) commit-threads)
+                (commit-rows (nreverse commit-rows)))
+            (push (list :ids (mapcar (lambda (e) (plist-get (car e) :id)) commit-rows)
                         :beg (point-min) :end (max (point-min) (1- pos)) :pos pos :type 'commit)
                   magit-review--placements)
             (magit-review--overlay
@@ -711,7 +711,7 @@ verbatim.  Explicit line breaks are always preserved."
              (concat (magit-review--summary-row threads) "\n"
                      (if magit-review--hidden ""
                        (mapconcat (lambda (row) (concat row "\n"))
-                                  (cl-loop for (th note) in (reverse commit-rows)
+                                  (cl-loop for (th note) in commit-rows
                                            append (magit-review--thread-rows th note))
                                   "")))))
           (setq magit-review--placements

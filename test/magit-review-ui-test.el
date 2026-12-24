@@ -66,6 +66,7 @@
                            "on removed two")
    (magit-review-test--add '(:kind "file" :path "a.txt" :old_path "a.txt") "on file")
    (magit-review-test--add '(:kind "commit") "on commit")
+   (magit-review-test--add '(:kind "commit") "again on commit")
    (magit-review-test--add '(:kind "line" :path "a.txt" :old_path "a.txt" :old nil :new (:start 1 :end 1))
                            "outside hunk? no, context")
    (with-current-buffer (magit-review-test--show "HEAD")
@@ -79,8 +80,9 @@
        (should (string-match-p "on file" (cdr (nth 0 strings))))
        (should (string-match-p "on removed two" (cdr (nth 2 strings))))
        (should (string-match-p "on TWO" (cdr (nth 3 strings))))
+       ;; Every commit thread shows above the diff, oldest first.
        (should (cl-some (lambda (ov) (and (overlay-get ov 'magit-review)
-                                          (string-match-p "on commit"
+                                          (string-match-p "on commit\\(?:.\\|\n\\)*again on commit"
                                                           (or (overlay-get ov 'before-string) ""))))
                         (overlays-in (point-min) (point-max))))
        ;; Re-rendering and refreshing never change the buffer text.
